@@ -54,9 +54,9 @@ grepn() {
 
 printf '\n=== 1. 静态检查 ===\n'
 chk "sh -n 语法通过" sh -n "$S"
-grepq "版本号为 2.4.1" 'VERSION="2.4.1"'
-grepq "头注释版本一致" '# 版本：2.4.1'
-if [ "$(grep -c $'\xef\xbf\xbd' "$S")" = "0" ]; then
+grepq "版本号为 2.7.0" 'VERSION="2.7.0"'
+grepq "头注释版本一致" '# 版本：2.7.0'
+if [ "$(grep -c '�' "$S")" = "0" ]; then
     PASS=$((PASS+1)); printf '  [PASS] %s\n' "无 U+FFFD 乱码"
 else
     FAIL=$((FAIL+1)); printf '  [FAIL] %s\n' "存在 U+FFFD 乱码"
@@ -69,10 +69,10 @@ grepq "mv 原子替换" 'mv -f "$tmp_conf" "$UNBOUND_CONF"'
 grepn "不再直接覆盘" '} > "$UNBOUND_CONF"'
 
 printf '\n=== 3. P0-2 符号链接检测 ===\n'
-grepq "unlink_resolv 函数存在" '^unlink_resolv() {'
-grepq "检测 -L 符号链接" 'if \[ -L /etc/resolv.conf \]'
-grepq "记录原链接目标" 'RESOLV_LINK_SAVE'
-grepq "write_resolv 调用 unlink_resolv" 'unlink_resolv || return 1'
+grepq "保存软链" 'cp -a "$item"'
+grepq "检测链接" '-L "$item"'
+grepq "恢复快照" 'restore_snapshot()'
+grepq "原子替换入口" 'mv -f "$CLEANUP_TMP" /etc/resolv.conf'
 
 printf '\n=== 4. P0-3 dhcpcd hook 追加 ===\n'
 grepq "使用 >> 追加" 'cat >> "$hook_file"'
@@ -94,7 +94,7 @@ grepq "restore 里删 marker" 'rm -f "$MANAGED_MARKER"'
 grepq "restore 里还 DHCP 保护" 'restore_dhcp_guards'
 
 printf '\n=== 7. write_resolv 返回值 ===\n'
-grepq "写入失败 return 1" '无法写入 /etc/resolv.conf'
+grepq "入口写失败传播" '/etc/resolv.conf || return 1'
 grepq "结尾 return 0" '^    return 0$'
 
 printf '\n=== 8. IPv6 ===\n'
@@ -112,10 +112,10 @@ grepq "全局 trap INT TERM" "trap 'on_interrupt' INT TERM"
 printf '\n=== 10. --dry-run ===\n'
 grepq "DRY_RUN 全局变量" 'DRY_RUN=0'
 grepq "--dry-run 参数分支" '\-\-dry-run)'
-grepq "apply 有 dry-run 分支" '\[dry-run\] 以下是将要执行的全部改动'
+grepq "预览模式" '仅预览'
 grepq "不写入 unbound" '\[dry-run\] 将写入 \$UNBOUND_CONF'
 grepq "不写入 resolv" '\[dry-run\] 将写入 /etc/resolv.conf'
-grepq "用法提示含 dry-run" 'dry-run\]'
+grepq "预演校验" 'RUN_DIR/preview.conf'
 
 printf '\n=== 11. do-ip6 位置正确 ===\n'
 # do-ip6 必须在 server 块内（forward-zone 之前）
@@ -161,24 +161,24 @@ grepq "uninstall 参数分支" '\-\-uninstall)'
 grepq "uninstall 停服务" 'rc-service unbound stop'
 grepq "uninstall 删自启" 'rc-update del unbound default'
 grepq "uninstall 清标记" 'rm -f "\$MANAGED_MARKER"'
-grepq "uninstall 恢复 resolved" 'systemctl enable --now systemd-resolved'
-grepq "uninstall 公共DNS兜底" 'nameserver 1.1.1.1'
-grepq "uninstall 后验证解析" 'wait_dns_ready; then'
+grepq "按原服务状态恢复" 'restore_units()'
+grepq "保存首次快照" 'BASE=\$STATE/original'
+grepq "卸载验证系统解析" 'restore_snapshot "$BASE" && verify_system_dns'
 
 printf '\n=== 17. 依赖安装确认 ===\n'
 grepq "--yes 可跳过确认" 'ASSUME_YES=1'
 grepq "装包前询问" '是否现在安装'
-grepq "dry-run 不装包" 'DRY_RUN" -ne 1 \] && \[ "\$ASSUME_YES"'
+grepq "预演缺依赖失败退出" '预演不装包'
 
 printf '\n=== 18. 节点缓存降级 ===\n'
 grepq "NODE_CACHE 定义" 'NODE_CACHE="\/var\/lib\/dns-setup\/nodes.cache"'
 grepq "解析失败读缓存" '上次缓存'
-grepq "成功后写缓存" '> "\$NODE_CACHE"'
+grepq "原子更新缓存" 'mv -f "$NODE_CACHE.new"'
 
 printf '\n=== 19. 备份保留策略 ===\n'
 grepq "BACKUP_KEEP 可配" 'BACKUP_KEEP:-10'
 grepq "按时间戳裁剪" 'BACKUP_KEEP" -gt 0'
-grepq "只动两类文件" 'for prefix in resolv.conf unbound.conf'
+grepq "严格时间戳" 'stamp='
 
 printf '\n=== 20. resolv.conf 保留 search ===\n'
 grepq "提取 search/domain" 'search_lines='
@@ -186,9 +186,9 @@ grepq "写回 search" '"$search_lines"'
 grepq "超时兜底 options" 'options timeout:1 attempts:2'
 
 printf '\n=== 21. wget 兜底非死代码 ===\n'
-grepq "wget 忽略证书" 'no-check-certificate'
-grepq "wget 校验非空" '\[ -s "\$output" \] && return 0'
-grepq "curl 分支校验非空" 'curl -fsSL.*return 0'
+grepn "禁止跳过证书验证" 'no-check-certificate'
+grepq "校验下载非空" '-s "$output"'
+grepq "保留 TLS 主机名" '--resolve'
 grepq "失败时清理空文件" 'rm -f "\$output"'
 
 printf '\n=== 22. 显式 if 代替 A&&B||C ===\n'

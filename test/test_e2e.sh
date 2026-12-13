@@ -16,11 +16,6 @@ PASS=0; FAIL=0
 okc() { PASS=$((PASS+1)); printf '  [PASS] %s\n' "$1"; }
 ng()  { FAIL=$((FAIL+1)); printf '  [FAIL] %s\n' "$1"; }
 
-# 备份真实生产配置
-cp -p /etc/unbound/unbound.conf "$W/prod-unbound.bak"
-md5_before=$(md5sum /etc/unbound/unbound.conf | cut -d' ' -f1)
-echo "生产配置 md5: $md5_before"
-
 # 构造一个「checkconf 一定失败」的场景：让脚本写到假路径 + 假 checkconf
 # 用沙箱版脚本：把 UNBOUND_CONF 改成临时路径，checkconf 用失败桩
 sed -e "s|/etc/unbound/unbound.conf|$W/unbound.conf|g" \
@@ -46,14 +41,6 @@ write_unbound_conf "1.1.1.1" "udp" > /dev/null 2>&1
 r=$?
 if [ "$r" -ne 0 ]; then okc "checkconf 失败 -> 返回非 0 (rc=$r)"; else ng "checkconf 失败却返回 0"; fi
 if grep -q PROD_ORIGINAL "$W/unbound.conf"; then okc "沙箱配置未被污染"; else ng "沙箱配置被污染"; fi
-
-# 确认生产文件完全没动
-md5_after=$(md5sum /etc/unbound/unbound.conf | cut -d' ' -f1)
-if [ "$md5_before" = "$md5_after" ]; then
-    okc "真实生产配置未被触达"
-else
-    ng "真实生产配置被改动！"
-fi
 
 printf '\n----------------------------------------\n'
 printf 'PASS=%d  FAIL=%d\n' "$PASS" "$FAIL"

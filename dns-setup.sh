@@ -1,11 +1,11 @@
 #!/bin/sh
 # dns-setup.sh - 通用 DNS 配置工具
-# 版本：2.4.1
+# 版本：2.7.0
 # 自动从 AKDNS 官方脚本读取节点；每个节点测速 2 次（节点间并发）
 # 支持 Alpine/openrc、Debian/Ubuntu/systemd，防止 DHCP 覆盖 resolv.conf
 # v2.2.0 新增：验证失败自动回滚、手动输入 IPv4 校验、并发测速、unbound.conf 一并还原
 
-VERSION="2.4.1"
+VERSION="2.7.0"
 AKDNS_URL="https://raw.githubusercontent.com/akile-network/aktools/refs/heads/main/akdns.sh"
 UNBOUND_CONF="/etc/unbound/unbound.conf"
 BACKUP_DIR="/var/lib/dns-setup/backup"
@@ -80,38 +80,34 @@ detect_system() {
     fi
 }
 
+
+missing_deps() {
+    for dep in unbound unbound-checkconf dig; do
+        command -v "$dep" >/dev/null 2>&1 || echo "$dep"
+    done
+    command -v wget >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 || echo 'wget/curl'
+}
+install_deps() {
+    case "$INIT" in
+        openrc) apk add --no-cache unbound bind-tools curl ;;
+        systemd) apt-get update -qq && apt-get install -y unbound dnsutils curl ;;
+        *) return 1 ;;
+    esac
+}
 ensure_deps() {
-    need=0
-    command -v unbound >/dev/null 2>&1 || need=1
-    command -v dig >/dev/null 2>&1 || need=1
-    command -v wget >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 || need=1
-
-    if [ "$need" -eq 0 ]; then
-        return 0
+    missing=$(missing_deps)
+    [ -n "$missing" ] || return 0
+    warn "缺少依赖：$missing"
+    if [ "$DRY_RUN" = 1 ]; then err '预演不装包，无法完成测速或配置校验。'; return 1; fi
+    if [ "$ASSUME_YES" != 1 ]; then
+        printf '是否现在安装？[y/N] '
+        read -r reply || return 1
+        case "$reply" in y|Y|yes|YES) ;; *) return 1;; esac
     fi
-
-    # 生产机上静默装包属于副作用，必须让用户确认。
-    if [ "$DRY_RUN" -ne 1 ] && [ "$ASSUME_YES" -ne 1 ]; then
-        printf "缺少依赖（unbound / dig / wget），是否现在安装？[y/N] "
-        if ! ask_yes; then
-            err "已取消（可手动安装后重试）。"
-            return 1
-        fi
-    fi
-
-    info "正在安装 unbound、dig 和 wget..."
-    if [ "$OS" = "Alpine Linux" ]; then
-        apk add --no-cache unbound bind-tools wget
-    elif [ "$OS" = "Debian/Ubuntu" ]; then
-        apt-get update -qq
-        apt-get install -y unbound dnsutils wget
-    else
-        err "无法自动识别软件包管理器，请手动安装 unbound、dig、wget。"
-        return 1
-    fi
+    ROLLBACK_NEEDED=1
+    install_deps && [ -z "$(missing_deps)" ]
 }
 
-mkdir -p /var/lib/dns-setup 2>/dev/null || true
 RAW_HOST="raw.githubusercontent.com"
 RAW_IP_CACHE="/var/lib/dns-setup/raw_ip"
 
@@ -131,23 +127,11 @@ fetch_by_ip() {
         ip=$(cat "$RAW_IP_CACHE" 2>/dev/null | head -1)
     fi
     [ -n "$ip" ] || return 1
-    mkdir -p "$(dirname "$RAW_IP_CACHE")" 2>/dev/null || true
-    printf '%s\n' "$ip" > "$RAW_IP_CACHE" 2>/dev/null || true
-    path=${url#https://$host}
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 8 --resolve "$host:443:$ip" "$url" -o "$output"             && [ -s "$output" ] && return 0
+    if curl -fsSL --max-time 20 --resolve "$host:443:$ip" "$url" -o "$output" 2>/dev/null && [ -s "$output" ]; then
+        if [ "$DRY_RUN" = 0 ]; then printf '%s\n' "$ip" > "$RAW_IP_CACHE" || :; fi
+        return 0
     fi
-    if command -v wget >/dev/null 2>&1; then
-        # 直连 IP 时证书 CN 与 IP 不匹配，不加 --no-check-certificate
-        # 必然 SSL 验证失败（实测 wget rc=5，且会留下 0 字节文件），
-        # 这样这个兜底分支就是死代码，DNS 已断的机器永远救不回来。
-        # 安全上可接受：URL 是我们写死的 GitHub raw，且已用 Host 头指定
-        # 目标主机，随后还会校验下载内容是否含 DNS_LIST。
-        wget -q --timeout=15 --no-check-certificate \
-            --header="Host: $host" -O "$output" \
-            "https://$ip$path" 2>/dev/null             && [ -s "$output" ] && return 0
-    fi
-    rm -f "$output" 2>/dev/null || true
+    rm -f "$output"
     return 1
 }
 
@@ -157,46 +141,36 @@ download_text() {
         wget -q -T 15 -O "$output" "$AKDNS_URL" && return 0
     fi
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 8 "$AKDNS_URL" -o "$output" && return 0
+        curl -fsSL --max-time 20 "$AKDNS_URL" -o "$output" && return 0
     fi
     # 常规下载失败（多半是本机 DNS 已断），走 IP 直连兜底
     info "常规下载失败，尝试绕过本机 DNS 直连获取..."
     fetch_by_ip "$RAW_HOST" "$AKDNS_URL" "$output"
 }
 
+
+normalize_nodes() {
+    awk '{for(i=1;i<=NF;i++) {ip=$i; if(split(ip,a,".")!=4) continue; good=1;
+        for(j=1;j<=4;j++) if(a[j]!~/^[0-9]+$/ || length(a[j])>3 || a[j]+0>255) good=0;
+        if(good && !seen[ip]++ && count++<64) print ip}}'
+}
 load_akdns_nodes() {
-    akdns_file=$(mktemp /tmp/akdns.XXXXXX) || {
-        err "无法创建临时文件。"
-        return 1
-    }
-
-    info "正在下载 AKDNS 官方脚本并读取节点列表..."
-    if ! download_text "$akdns_file"; then
-        rm -f "$akdns_file"
-        err "无法下载 AKDNS 官方脚本：$AKDNS_URL"
-        return 1
+    DNS_LIST=''
+    akdns_file=$RUN_DIR/akdns
+    if download_text "$akdns_file"; then
+        DNS_LIST=$(sed -n '/^DNS_LIST=(/,/^)/p' "$akdns_file" | tr '"' ' ' | normalize_nodes)
     fi
-
-    DNS_LIST=$(sed -n '/^DNS_LIST=(/,/^)/p' "$akdns_file" |
-        sed -n 's/.*"\([0-9][0-9.]*\)".*/\1/p' | tr '\n' ' ')
-    rm -f "$akdns_file"
-
     if [ -z "$DNS_LIST" ]; then
-        # 上游脚本改了格式（单引号/换行分隔/变量拼接）时解析会空。
-        # 这时不应直接失败，用上次成功的列表降级。
         if [ -s "$NODE_CACHE" ]; then
-            DNS_LIST=$(cat "$NODE_CACHE" 2>/dev/null)
-            if [ -n "$DNS_LIST" ]; then
-                warn "无法从官方脚本解析节点，使用上次缓存：$DNS_LIST"
-                return 0
-            fi
+            DNS_LIST=$(normalize_nodes < "$NODE_CACHE")
+            warn "下载或解析失败，使用上次缓存，更新时间：$(date -r "$NODE_CACHE" 2>/dev/null || echo unknown)"
+            if find "$NODE_CACHE" -mtime +6 2>/dev/null | grep -q .; then warn '缓存超过 7 天，将重新测速。'; fi
         fi
-        err "没有从 AKDNS 官方脚本中读取到 DNS_LIST（也无可用缓存）。"
-        return 1
+        [ -n "$DNS_LIST" ] || { err '无有效缓存，请通过菜单手工配置。'; return 1; }
+    elif [ "$DRY_RUN" != 1 ]; then
+        printf '%s\n' "$DNS_LIST" > "$NODE_CACHE.new" && mv -f "$NODE_CACHE.new" "$NODE_CACHE" || warn '节点缓存更新失败'
     fi
-
-    printf '%s\n' "$DNS_LIST" > "$NODE_CACHE" 2>/dev/null || true
-    ok "已读取 AKDNS 节点：$DNS_LIST"
+    return 0
 }
 
 valid_ip6() {
@@ -244,158 +218,63 @@ valid_ip() {
 }
 
 measure_dns() {
-    dns="$1"
-    extra="$2"
-    sum=0
-    valid=0
-    i=1
-
-    while [ "$i" -le "$COUNT" ]; do
-        query_time=$(dig @"$dns" "$TEST_DOMAIN" $extra \
-            +stats +time="$TIMEOUT" +tries=1 2>/dev/null |
-            awk '/Query time/ {print $4; exit}')
-        case "$query_time" in
-            ''|*[!0-9]*) ;;
-            *)
-                sum=$((sum + query_time))
-                valid=$((valid + 1))
-                ;;
-        esac
-        i=$((i + 1))
+    sum=0; valid=0; i=0
+    while [ "$i" -lt "$COUNT" ]; do
+        query_time=$(dig "@$1" "$TEST_DOMAIN" "$2" +stats +time="$TIMEOUT" +tries=1 2>/dev/null |
+            awk '/status: NOERROR,/{ok=1} /ANSWER: [1-9]/{answer=1} /Query time:/{if(ok && answer) print $4}')
+        case "$query_time" in ''|*[!0-9]*) ;; *) sum=$((sum+query_time)); valid=$((valid+1));; esac
+        i=$((i+1))
     done
-
-    if [ "$valid" -eq 0 ]; then
-        printf '%s\n' 1000
-    else
-        printf '%s\n' $((sum / valid))
-    fi
+    if [ "$valid" -gt 0 ]; then printf '%d %d\n' "$valid" "$((sum/valid))"; else echo '0 0'; fi
 }
 
 scan_dns() {
-    CHOSEN_SERVER=""
-    CHOSEN_PROTO=""
-    scan_file="/tmp/dns-scan.$$"
-    : > "$scan_file"
-
-    info "并发测试所有节点（每个节点 UDP/TCP 各 ${COUNT} 次），测试域名：$TEST_DOMAIN"
-    printf "\n  %-20s %-14s %-14s\n" "DNS 地址" "UDP 平均延迟" "TCP 平均延迟"
-    printf "  %-20s %-14s %-14s\n" "--------------------" "--------------" "--------------"
-
-    # 节点间并发测速；单节点内部 UDP 与 TCP 各 COUNT 次串行
+    scan_file="$RUN_DIR/scan"
+    : > "$scan_file" || return 1
     for dns in $DNS_LIST; do
         (
-            udp_ms=$(measure_dns "$dns" "")
-            tcp_ms=$(measure_dns "$dns" "+tcp")
-            printf '%s %s %s\n' "$dns" "$udp_ms" "$tcp_ms" >> "$scan_file"
+            udp=$(measure_dns "$dns" +notcp)
+            tcp=$(measure_dns "$dns" +tcp)
+            printf '%s %s %s\n' "$dns" "$udp" "$tcp" >> "$scan_file"
         ) &
     done
     wait
-
-    for dns in $DNS_LIST; do
-        line=$(awk -v d="$dns" '$1==d {print; exit}' "$scan_file")
-        [ -z "$line" ] && continue
-        set -- $line
-        udp_ms=$2
-        tcp_ms=$3
-        udp_text="不可用"
-        tcp_text="不可用"
-        [ "$udp_ms" -lt 1000 ] 2>/dev/null && udp_text="${udp_ms} ms"
-        [ "$tcp_ms" -lt 1000 ] 2>/dev/null && tcp_text="${tcp_ms} ms"
-        printf "  %-20s %-14s %-14s\n" "$dns" "$udp_text" "$tcp_text"
+    awk -v c="$COUNT" '{printf "%s  UDP %d/%d %dms  TCP %d/%d %dms\n",$1,$2,c,$3,$4,c,$5}' "$scan_file"
+    for CHOSEN_PROTO in udp tcp; do
+        ranked=$(awk -v p="$CHOSEN_PROTO" '{k=(p=="udp"?2:4); if($k>0) print $k,$(k+1),$1}' "$scan_file" | sort -k1,1nr -k2,2n -k3,3)
+        [ -n "$ranked" ] || continue
+        CHOSEN_SERVER=$(echo "$ranked" | awk 'NR==1{print $3}')
+        BACKUP_SERVERS=$(echo "$ranked" | awk 'NR>1 && NR<=4{print $3}')
+        ok "按成功次数、平均延迟选择 $CHOSEN_SERVER ($CHOSEN_PROTO)"
+        return 0
     done
-
-    best_udp_line=$(awk '$2 < 1000 {print $2, $1}' "$scan_file" |
-        sort -n | head -1)
-    best_tcp_line=$(awk '$3 < 1000 {print $3, $1}' "$scan_file" |
-        sort -n | head -1)
-
-    # 除最快节点外，把其余可用节点作为备用上游（最多 3 个）
-    BACKUP_SERVERS=""
-    if [ -n "$best_udp_line" ]; then
-        BACKUP_SERVERS=$(awk '$2 < 1000 {print $2, $1}' "$scan_file" |
-            sort -n | awk 'NR>1 && n<3 {printf "%s ", $2; n++}')
-    else
-        BACKUP_SERVERS=$(awk '$3 < 1000 {print $3, $1}' "$scan_file" |
-            sort -n | awk 'NR>1 && n<3 {printf "%s ", $2; n++}')
-    fi
-
-    if [ -n "$best_udp_line" ]; then
-        best_ms=$(echo "$best_udp_line" | awk '{print $1}')
-        CHOSEN_SERVER=$(echo "$best_udp_line" | awk '{print $2}')
-        CHOSEN_PROTO="udp"
-        ok "检测到可用 UDP，选择最快节点：$CHOSEN_SERVER（${best_ms} ms）"
-    elif [ -n "$best_tcp_line" ]; then
-        best_ms=$(echo "$best_tcp_line" | awk '{print $1}')
-        CHOSEN_SERVER=$(echo "$best_tcp_line" | awk '{print $2}')
-        CHOSEN_PROTO="tcp"
-        warn "所有 UDP DNS 均不可用，切换为 TCP。"
-        ok "选择最快 TCP 节点：$CHOSEN_SERVER（${best_ms} ms）"
-        [ "$OS" = "Alpine Linux" ] &&
-            info "Alpine 使用 musl，将由 unbound 强制转发 TCP。"
-    else
-        rm -f "$scan_file"
-        err "UDP 和 TCP 都没有可用 DNS 节点。"
-        return 1
-    fi
-
-    rm -f "$scan_file"
+    err 'UDP/TCP 无可用节点'; return 1
 }
 
 write_unbound_conf() {
     servers="$1"
     proto="$2"
-    mkdir -p /etc/unbound || return 1
-
-    # 先写临时文件再校验，最后 atomic mv 覆盘。
-    # 旧实现直接 > $UNBOUND_CONF，一旦 checkconf 失败就 return，
-    # 坏配置已经落在生产文件上；当下因为旧进程还跑旧内存配置看不出问题，
-    # 下次重启 unbound 就再也起不来，DNS 彻底中断。
-    tmp_conf="${UNBOUND_CONF}.tmp.$$"
-    CLEANUP_TMP="$tmp_conf"
-
-    # 配了 logfile 就必须保证 unbound 能写。否则 unbound 启动失败，
-    # 而症状只是 DNS 不通，很难联想到是日志权限问题。
-    # dry-run 也要探测一次可写性，否则打印出来的配置与实际会写入的不一致。
-    logdir="/var/log"
-    logfile="$logdir/unbound.log"
-    if [ "$DRY_RUN" -ne 1 ]; then
-        mkdir -p "$logdir" 2>/dev/null || true
-        [ -f "$logfile" ] || : >> "$logfile" 2>/dev/null || true
-        if ! touch "$logfile" 2>/dev/null; then
-            warn "无法创建 $logfile，本配置将不启用 logfile。"
-            LOGFILE_OK=0
-        else
-            LOGFILE_OK=1
-            chown unbound:unbound "$logfile" 2>/dev/null || true
-            chmod 640 "$logfile" 2>/dev/null || true
-        fi
+    if [ "$DRY_RUN" = 1 ]; then
+        tmp_conf="$RUN_DIR/preview.conf"
     else
-        # 只判断目录可写，不创建任何文件
-        if [ -w "$logdir" ] || [ -w "$logfile" ]; then
-            LOGFILE_OK=1
-        else
-            LOGFILE_OK=0
-        fi
+        mkdir -p "$(dirname "$UNBOUND_CONF")" || return 1
+        tmp_conf="${UNBOUND_CONF}.tmp.$$"
     fi
-
-    {
-        # do-ip6 必须与上游地址族匹配，且必须写在 server: 块内部。
-        # 写在 forward-zone: 之后会被 unbound-checkconf 判为语法错误；
-        # 写死 no 时手动输入的 IPv6 上游永远不会被真正使用。
-        if printf '%s\n' "$servers" | grep -q ':'; then
-            do_ip6_line="yes"
-        else
-            do_ip6_line="no"
+    LOGFILE_LINES='    use-syslog: no'
+    if [ "$DRY_RUN" = 0 ] && [ "$UNBOUND_CONF" = /etc/unbound/unbound.conf ] && id unbound >/dev/null 2>&1; then
+        if [ ! -e /var/log/unbound.log ] && [ -d /var/log ]; then
+            (umask 027; touch /var/log/unbound.log && chown unbound:unbound /var/log/unbound.log) || :
         fi
-    # 注意：本 heredoc 内容均为字面量（不含 $ 与反引号），
-    # 去掉引号仅为了让 $do_ip6_line / $CACHE_MIN_TTL / $LOGFILE_LINES 展开。
-        if [ "${LOGFILE_OK:-0}" -eq 1 ]; then
+        if [ "$(stat -c %U /var/log/unbound.log 2>/dev/null)" = unbound ]; then
             LOGFILE_LINES='    logfile: "/var/log/unbound.log"
     log-time-ascii: yes
     use-syslog: no'
-        else
-            LOGFILE_LINES='    use-syslog: no'
         fi
+    fi
+    CLEANUP_TMP="$tmp_conf"
+    {
+        do_ip6_line=no
+        if printf '%s\n' "$servers" | grep -q ':'; then do_ip6_line=yes; fi
         cat <<CONF
 server:
     interface: 127.0.0.1
@@ -441,7 +320,7 @@ CONF
             seen_dns="$seen_dns$dns "
             printf '    forward-addr: %s@53\n' "$dns"
         done
-    } > "$tmp_conf"
+    } > "$tmp_conf" || return 1
 
     if ! unbound-checkconf "$tmp_conf" >/dev/null 2>&1; then
         err "unbound 配置检查失败（已放弃写入，原配置未动）："
@@ -485,10 +364,10 @@ restart_unbound() {
             sleep 1
             rc-service unbound start >/dev/null 2>&1
         fi
-        rc-update add unbound default >/dev/null 2>&1 || true
+        rc-update add unbound default >/dev/null 2>&1 || return 1
     elif [ "$INIT" = "systemd" ]; then
-        systemctl enable --now unbound >/dev/null 2>&1
-        systemctl restart unbound >/dev/null 2>&1
+        systemctl enable unbound >/dev/null 2>&1 || return 1
+        systemctl restart unbound >/dev/null 2>&1 || return 1
         if ! unbound_running; then
             systemctl stop unbound >/dev/null 2>&1
             sleep 1
@@ -506,23 +385,6 @@ restart_unbound() {
     ok "unbound 已运行。"
 }
 
-unlink_resolv() {
-    # Debian/Ubuntu 上 systemd-resolved 会把 /etc/resolv.conf 做成指向
-    # /run/systemd/resolve/stub-resolv.conf 的符号链接。直接 > 写入会穿透
-    # 链接写到 /run（tmpfs），重启全丢，chattr 也加在 tmpfs 上无效。
-    # 这里先把原链接目标记下来备用，再替换成实体文件。
-    if [ -L /etc/resolv.conf ]; then
-        target=$(readlink /etc/resolv.conf 2>/dev/null)
-        if [ ! -f "$RESOLV_LINK_SAVE" ]; then
-            mkdir -p "$(dirname "$RESOLV_LINK_SAVE")" 2>/dev/null || true
-            printf '%s\n' "$target" > "$RESOLV_LINK_SAVE" 2>/dev/null || true
-        fi
-        warn "检测到 /etc/resolv.conf 是符号链接（-> ${target:-?}），改为实体文件。"
-        rm -f /etc/resolv.conf || return 1
-    fi
-    return 0
-}
-
 write_resolv() {
     if [ "$DRY_RUN" -eq 1 ]; then
         info "[dry-run] 将写入 /etc/resolv.conf：nameserver 127.0.0.1"
@@ -531,33 +393,17 @@ write_resolv() {
         fi
         return 0
     fi
-    chattr -i /etc/resolv.conf 2>/dev/null || true
+    if immutable; then chattr -i /etc/resolv.conf || return 1; fi
 
-    # 先抽走原有的 search / domain 行。云环境的主机名短名解析
-    # （hostname 不带域名）依赖 search 域，丢了会导致内部服务名解析失败。
-    search_lines=""
-    if [ -f /etc/resolv.conf ]; then
-        search_lines=$(grep -E '^[[:space:]]*(search|domain)[[:space:]]+' /etc/resolv.conf 2>/dev/null)
-    fi
-
-    unlink_resolv || return 1
-    # 写入失败必须返回非 0：旧实现最后一句是 ok()（恒为 true），
-    # 导致 apply_dns 里的 write_resolv || { 回滚 } 永远不会执行。
-    if ! {
-        printf 'nameserver 127.0.0.1\n'
-        [ -n "$search_lines" ] && printf '%s\n' "$search_lines"
-    } > /etc/resolv.conf 2>/dev/null; then
-        err "无法写入 /etc/resolv.conf。"
-        return 1
-    fi
-    # 兜底超时：unbound 若意外挂掉，默认 5s x 2 次尝试会卡 10 秒。
-    # 设为 1s x 2，最多卡 2 秒。必须写在 options 行且放最后。
-    if [ -f /etc/resolv.conf ] &&
-        ! grep -q '^options' /etc/resolv.conf 2>/dev/null; then
-        printf 'options timeout:1 attempts:2\n' >> /etc/resolv.conf 2>/dev/null || true
-    fi
-    touch "$MANAGED_MARKER" 2>/dev/null || true
-    ok "系统 DNS 已指向本机 unbound：127.0.0.1"
+    search_lines=$(grep -E '^[[:space:]]*(search|domain)[[:space:]]+' /etc/resolv.conf 2>/dev/null || :)
+    CLEANUP_TMP=/etc/resolv.conf.new.$$
+    {
+        printf 'nameserver 127.0.0.1\n' &&
+        if [ -n "$search_lines" ]; then printf '%s\n' "$search_lines"; fi &&
+        printf 'options timeout:1 attempts:2\n'
+    } > "$CLEANUP_TMP" && mv -f "$CLEANUP_TMP" /etc/resolv.conf || return 1
+    CLEANUP_TMP=''
+    touch "$MANAGED_MARKER" || return 1
     return 0
 }
 
@@ -590,7 +436,7 @@ protect_dhcp() {
     udhcpc_script="/usr/share/udhcpc/default.script"
     if [ -f "$udhcpc_script" ]; then
         if ! grep -q 'DNS-SETUP-MANAGED' "$udhcpc_script"; then
-            cp -p "$udhcpc_script" "${udhcpc_script}.dns-setup-bak"
+            cp -p "$udhcpc_script" "${udhcpc_script}.dns-setup-bak" || return 1
             tmp="${udhcpc_script}.tmp.$$"
             in_func=0
             # 用 `|| [ -n "$line" ]` 兜住文件末尾无换行的情况，
@@ -641,7 +487,7 @@ protect_dhcp() {
             cat >> "$hook_file" <<HOOK
 # DNS-SETUP-MANAGED-BEGIN
 if [ -f "$MANAGED_MARKER" ]; then
-    skip_hooks="$skip_hooks resolv.conf"
+    skip_hooks="\${skip_hooks:-} resolv.conf"
     make_resolv_conf() { :; }
     build_resolv_conf() { :; }
 fi
@@ -663,7 +509,7 @@ HOOK
 
     if [ "$INIT" = "systemd" ] &&
         systemctl is-active systemd-resolved >/dev/null 2>&1; then
-        systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
+        systemctl disable --now systemd-resolved >/dev/null 2>&1 || return 1
         ok "已停用 systemd-resolved，避免它覆盖 DNS。"
         changed=1
     fi
@@ -687,7 +533,7 @@ NMCONF
                     changed=1
                     if command -v nmcli >/dev/null 2>&1; then
                         systemctl reload NetworkManager >/dev/null 2>&1 ||
-                            systemctl restart NetworkManager >/dev/null 2>&1 || true
+                            systemctl reload NetworkManager >/dev/null 2>&1 || true
                     fi
                 else
                     warn "无法写入 $nm_dir/99-dns-setup.conf。"
@@ -715,7 +561,11 @@ NMCONF
                 drop="$nd_dir/$base.d"
                 if mkdir -p "$drop" 2>/dev/null && cat > "$drop/99-dns-setup.conf" <<'NDCONF'
 # DNS-SETUP-MANAGED
-[Network]
+[DHCPv4]
+UseDNS=no
+[DHCPv6]
+UseDNS=no
+[IPv6AcceptRA]
 UseDNS=no
 NDCONF
                 then
@@ -725,7 +575,7 @@ NDCONF
             if [ "$nd_changed" -eq 1 ]; then
                 ok "已配置 systemd-networkd 不接管 DNS。"
                 changed=1
-                systemctl restart systemd-networkd >/dev/null 2>&1 || true
+                networkctl reload >/dev/null 2>&1 || true
             fi
         fi
     fi
@@ -763,24 +613,191 @@ RCCONF
 
     [ "$changed" -eq 0 ] &&
         warn "没有发现可修改的 DHCP/DNS 管理器，仅完成 resolv.conf 写入。"
+    return 0
+}
+
+STATE=/var/lib/dns-setup
+BASE=$STATE/original
+LOCK=$STATE/lock
+LOCKED=0
+
+lock_write() {
+    (umask 077; mkdir -p "$STATE") && chmod 700 "$STATE" || return 1
+    if ! mkdir "$LOCK" 2>/dev/null; then
+        err "已有写操作或遗留锁：$LOCK；请核实 pid 和事务快照后再处理。"
+        return 1
+    fi
+    LOCKED=1
+    echo "$$" > "$LOCK/pid" || return 1
+}
+
+immutable() {
+    [ ! -L /etc/resolv.conf ] && lsattr /etc/resolv.conf 2>/dev/null | awk '{print $1}' | grep -q i
+}
+
+paths() {
+    printf '%s\n' /etc/resolv.conf "$UNBOUND_CONF" "$MANAGED_MARKER" "$RESOLV_LINK_SAVE" \
+        /etc/dhcpcd.enter-hook /etc/resolvconf.conf /usr/share/udhcpc/default.script \
+        /usr/share/udhcpc/default.script.dns-setup-bak /etc/NetworkManager/conf.d/99-dns-setup.conf \
+        /etc/dhcpcd.enter-hooks.d/50-dns-setup-protect /usr/lib/dhcpcd/dhcpcd-hooks.d/50-dns-setup-protect
+    for net in /etc/systemd/network/*.network; do
+        [ ! -f "$net" ] || printf '%s\n' "$net.d/99-dns-setup.conf"
+    done
+    for net in /etc/systemd/network/*.network.d/99-dns-setup.conf; do
+        [ ! -f "$net" ] || printf '%s\n' "$net"
+    done
 }
 
 save_pre_state() {
-    # 记录本次 apply 改动前的完整状态，供 rollback_changes 使用：
-    # resolv.conf 内容 / immutable 属性 / 是否被接管 / udhcpc 原始脚本存在性 /
-    # dhcpcd 钩子是否存在。旧实现只恢复 resolv.conf，其余改动全部保留，
-    # 导致 DHCP 被永久屏蔽但没有任何提示。
-    PRE_STATE_DIR=$(mktemp -d /tmp/dns-pre.XXXXXX) || return 1
-    cp -p /etc/resolv.conf "$PRE_STATE_DIR/resolv.conf" 2>/dev/null || true
-    if lsattr /etc/resolv.conf 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
-        printf '1\n' > "$PRE_STATE_DIR/immutable"
-    else
-        printf '0\n' > "$PRE_STATE_DIR/immutable"
-    fi
-    [ -f "$MANAGED_MARKER" ] && : > "$PRE_STATE_DIR/had_marker"
-    [ -f /etc/dhcpcd.enter-hook ] && : > "$PRE_STATE_DIR/had_enter_hook"
-    ROLLBACK_NEEDED=1
+    PRE_STATE_DIR=$(mktemp -d "$STATE/txn.XXXXXX") || return 1
+    paths | sort -u > "$PRE_STATE_DIR/paths" || return 1
+    while IFS= read -r item; do
+        if [ -L "$item" ] && [ "$item" != /etc/resolv.conf ]; then err "请先检查托管路径的符号链接：$item"; return 1; fi
+        if [ -L "$item" ] || [ -f "$item" ]; then
+            mkdir -p "$PRE_STATE_DIR/files$(dirname "$item")" &&
+                cp -a "$item" "$PRE_STATE_DIR/files$item" || return 1
+        elif [ -e "$item" ]; then return 1; fi
+    done < "$PRE_STATE_DIR/paths"
+    if immutable; then touch "$PRE_STATE_DIR/immutable" || return 1; fi
+    if [ "$INIT" = systemd ]; then
+        for unit in unbound systemd-resolved; do
+            enabled=$(systemctl is-enabled "$unit" 2>/dev/null || :)
+            active=$(systemctl is-active "$unit" 2>/dev/null || :)
+            case "$enabled:$active" in *masked*:active|*:activating|*:deactivating|:|*:unknown) err "服务状态不确定：$unit"; return 1;; esac
+            printf '%s %s\n' "${enabled:-not-found}" "${active:-inactive}" > "$PRE_STATE_DIR/$unit" || return 1
+        done
+    elif [ "$INIT" = openrc ]; then
+        enabled=disabled; active=inactive
+        if rc-update show default 2>/dev/null | grep -Eq '^[[:space:]]*unbound[[:space:]]'; then enabled=enabled; fi
+        if unbound_running; then active=active; fi
+        echo "$enabled $active" > "$PRE_STATE_DIR/unbound" || return 1
+    else return 1; fi
+    echo "$INIT" > "$PRE_STATE_DIR/init" || return 1
     return 0
+}
+
+restore_units() {
+    for unit in unbound systemd-resolved; do
+        [ -f "$1/$unit" ] || continue
+        read -r enabled active < "$1/$unit" || return 1
+        if [ "$INIT" = systemd ]; then
+            case "$enabled" in
+                not-found)
+                    if systemctl is-active --quiet "$unit"; then systemctl stop "$unit" || return 1; fi
+                    if systemctl is-enabled --quiet "$unit"; then systemctl disable "$unit" || return 1; fi
+                    continue ;;
+                masked*) continue ;;
+                enabled|disabled)
+                    now=$(systemctl is-enabled "$unit" 2>/dev/null || :)
+                    if [ "$now" != "$enabled" ]; then systemctl "${enabled%d}" "$unit" || return 1; fi ;;
+            esac
+            if [ "$active" = active ]; then
+                systemctl restart "$unit" || return 1
+            elif systemctl is-active --quiet "$unit"; then systemctl stop "$unit" || return 1; fi
+        else
+            if [ "$enabled" = enabled ]; then
+                rc-update add unbound default || return 1
+            elif rc-update show default | grep -Eq '^[[:space:]]*unbound[[:space:]]'; then
+                rc-update del unbound default || return 1
+            fi
+            if [ "$active" = active ]; then
+                rc-service unbound restart || return 1
+            elif unbound_running; then rc-service unbound stop || return 1; fi
+        fi
+    done
+    if [ "$INIT" = systemd ]; then
+        systemctl reload NetworkManager >/dev/null 2>&1 || :
+        networkctl reload >/dev/null 2>&1 || :
+    fi
+    return 0
+}
+
+restore_snapshot() {
+    [ "$(cat "$1/init" 2>/dev/null)" = "$INIT" ] && [ -s "$1/paths" ] || return 1
+    if immutable; then chattr -i /etc/resolv.conf || return 1; fi
+    restore_err=0
+    while IFS= read -r item; do
+        src="$1/files$item"
+        if [ -L "$src" ] || [ -f "$src" ]; then
+            mkdir -p "$(dirname "$item")" && cp -a "$src" "$item.restore.$$" &&
+                mv -f "$item.restore.$$" "$item" || restore_err=1
+        else
+            rm -f "$item" || restore_err=1
+        fi
+    done < "$1/paths"
+    restore_units "$1" || restore_err=1
+    if [ -f "$1/immutable" ]; then chattr +i /etc/resolv.conf && immutable || restore_err=1; fi
+    [ "$restore_err" -eq 0 ]
+}
+
+rollback_changes() {
+    trap '' INT TERM HUP
+    if restore_snapshot "$PRE_STATE_DIR"; then
+        warn '已恢复操作前配置及服务状态。'
+        ROLLBACK_NEEDED=0
+    else
+        err "回滚未完成，保留快照和锁：$PRE_STATE_DIR"
+        LOCKED=0
+    fi
+}
+
+finish() {
+    result=$?
+    trap - EXIT
+    if [ "$ROLLBACK_NEEDED" = 1 ]; then rollback_changes; [ "$result" != 0 ] || result=1; fi
+    if [ "$ROLLBACK_NEEDED" = 0 ] && [ -n "$PRE_STATE_DIR" ]; then rm -rf "$PRE_STATE_DIR"; fi
+    if [ -n "$CLEANUP_TMP" ]; then rm -f "$CLEANUP_TMP"; fi
+    if [ -n "${RUN_DIR:-}" ]; then rm -rf "$RUN_DIR"; fi
+    if [ "$LOCKED" = 1 ]; then rm -rf "$STATE/.first.$$" "$BACKUP_DIR/.stage.$$"; rm -f "$LOCK/pid"; rmdir "$LOCK"; fi
+    exit "$result"
+}
+
+on_interrupt() { exit 130; }
+
+list_backups() {
+    for entry in "$BACKUP_DIR"/resolv.conf.* "$BACKUP_DIR"/state.*; do
+        stamp=${entry##*.}
+        printf '%s\n' "$stamp" | grep -Eq '^[0-9]{8}-[0-9]{6}$' || continue
+        [ -f "$BACKUP_DIR/resolv.conf.$stamp" ] || [ -s "$BACKUP_DIR/state.$stamp/paths" ] || continue
+        printf '%s/resolv.conf.%s\n' "$BACKUP_DIR" "$stamp"
+    done | sort -ru
+}
+
+backup_current() {
+    mkdir -p "$BACKUP_DIR" || return 1
+    timestamp=$(date +%Y%m%d-%H%M%S)
+    while [ -e "$BACKUP_DIR/state.$timestamp" ] || [ -e "$BACKUP_DIR/resolv.conf.$timestamp" ] || [ -e "$BACKUP_DIR/unbound.conf.$timestamp" ]; do
+        sleep 1; timestamp=$(date +%Y%m%d-%H%M%S)
+    done
+    cp -a "$PRE_STATE_DIR" "$BACKUP_DIR/.stage.$$" && mv "$BACKUP_DIR/.stage.$$" "$BACKUP_DIR/state.$timestamp" || return 1
+    info "备份：$timestamp"
+}
+
+prune_backups() {
+    [ "$BACKUP_KEEP" -gt 0 ] || return 0
+    n=0
+    for b in $(list_backups); do
+        n=$((n+1)); [ "$n" -gt "$BACKUP_KEEP" ] || continue
+        stamp=${b##*.}
+        rm -f "$b" "$BACKUP_DIR/unbound.conf.$stamp"
+        rm -rf "$BACKUP_DIR/state.$stamp"
+    done
+}
+
+backup_details() {
+    for b in $(list_backups); do
+        stamp=${b##*.}; snap=$BACKUP_DIR/state.$stamp
+        if [ -d "$snap" ]; then
+            conf=$snap/files$UNBOUND_CONF
+            if [ -f "$snap/files$MANAGED_MARKER" ]; then mode=managed; else mode=original; fi
+        else conf=$BACKUP_DIR/unbound.conf.$stamp; mode=legacy; fi
+        proto=auto; upstream=-
+        if [ -f "$conf" ] && [ ! -L "$conf" ]; then
+            grep -Eq 'forward-tcp-upstream:[[:space:]]+yes' "$conf" && proto=tcp
+            upstream=$(awk '$1=="forward-addr:" {printf "%s ",$2}' "$conf")
+        fi
+        printf '%s  %s  %s  %s\n' "$stamp" "$mode" "$proto" "${upstream:--}"
+    done
 }
 
 restore_dhcp_guards() {
@@ -856,93 +873,6 @@ restore_dhcp_guards() {
     fi
 }
 
-rollback_changes() {
-    # 统一的撤销入口：apply_dns 失败分支、中断 trap、--restore 共用。
-    # 必须幂等：重复调用不应造成额外破坏。
-    chattr -i /etc/resolv.conf 2>/dev/null || true
-
-    if [ -n "${PRE_STATE_DIR:-}" ] && [ -d "$PRE_STATE_DIR" ]; then
-        if [ -s "$PRE_STATE_DIR/resolv.conf" ]; then
-            cp "$PRE_STATE_DIR/resolv.conf" /etc/resolv.conf 2>/dev/null ||
-                warn "恢复 /etc/resolv.conf 失败。"
-        fi
-        if [ "$(cat "$PRE_STATE_DIR/immutable" 2>/dev/null)" = "1" ]; then
-            chattr +i /etc/resolv.conf 2>/dev/null || true
-        fi
-    fi
-
-    if [ -n "${PRE_STATE_DIR:-}" ] && [ ! -f "$PRE_STATE_DIR/had_marker" ]; then
-        rm -f "$MANAGED_MARKER" 2>/dev/null || true
-    fi
-
-    restore_dhcp_guards
-
-    [ -n "${CLEANUP_TMP:-}" ] && rm -f "$CLEANUP_TMP" 2>/dev/null || true
-    if [ -n "${PRE_STATE_DIR:-}" ] && [ -d "$PRE_STATE_DIR" ]; then
-        rm -rf "$PRE_STATE_DIR" 2>/dev/null || true
-    fi
-    PRE_STATE_DIR=""
-    ROLLBACK_NEEDED=0
-    return 0
-}
-
-on_interrupt() {
-    printf '\n'
-    warn "检测到中断，正在回滚本次未完成的改动..."
-    if [ "$ROLLBACK_NEEDED" -eq 1 ]; then
-        rollback_changes
-        warn "已回滚。请检查 /etc/resolv.conf 与 unbound 状态后再重试。"
-    fi
-    [ -n "${CLEANUP_TMP:-}" ] && rm -f "$CLEANUP_TMP" 2>/dev/null || true
-    exit 130
-}
-
-list_backups() {
-    # 只接受 "<prefix>.YYYYMMDD-HHMMSS" 这种严格格式。
-    # 不这么做的后果：目录里任何 "<prefix>.something" 的文件（手工备份、
-    # 旧版残留、复制品）都会参与排序，而字典序里 "unknown" 排在数字之后，
-    # 倒排时就会抢占头部——导致 restore 把非时间戳文件当成「最新备份」，
-    # 也导致保留策略把真正最新的备份挤出窗口。
-    prefix="$1"
-    for f in $(ls -1 "$BACKUP_DIR/$prefix."* 2>/dev/null | sort -r); do
-        base=${f##*/}
-        stamp=${base#"$prefix".}
-        # 用 grep 做整串锚定，比 case 的定长模式更稳：
-        # case 模式长度写错（比如 8 位 vs 9 位）会静默全部不匹配。
-        if printf '%s\n' "$stamp" | grep -qE '^[0-9]{8}-[0-9]{6}$'; then
-            printf '%s\n' "$f"
-        fi
-    done
-}
-
-backup_current() {
-    mkdir -p "$BACKUP_DIR" || return 1
-    timestamp=$(date +%Y%m%d-%H%M%S)
-    chattr -i /etc/resolv.conf 2>/dev/null || true
-    if cp -p /etc/resolv.conf "$BACKUP_DIR/resolv.conf.$timestamp" 2>/dev/null; then
-        ok "当前配置已备份到：$BACKUP_DIR"
-    else
-        warn "无法备份当前 /etc/resolv.conf（继续执行）。"
-    fi
-    [ -f "$UNBOUND_CONF" ] &&
-        cp -p "$UNBOUND_CONF" "$BACKUP_DIR/unbound.conf.$timestamp" 2>/dev/null || true
-
-    # 备份无限累积会慢慢占盘，按时间戳保留最近 N 份。
-    # 注意：不能误删非本脚本产生的文件，只碰 resolv.conf.* 与 unbound.conf.*
-    case "$BACKUP_KEEP" in
-        ''|*[!0-9]*) BACKUP_KEEP=10 ;;
-    esac
-    if [ "$BACKUP_KEEP" -gt 0 ]; then
-        for prefix in resolv.conf unbound.conf; do
-            n=0
-            for f in $(ls -1 "$BACKUP_DIR/$prefix."* 2>/dev/null | sort -r); do
-                n=$((n + 1))
-                [ "$n" -gt "$BACKUP_KEEP" ] && rm -f "$f" 2>/dev/null || true
-            done
-        done
-    fi
-}
-
 dns_probe_ok() {
     # 只接受真正的解析结果行：dig 出错时（connection refused / no servers
     # could be reached）会把含数字的错误文本写到 stdout，必须过滤 ^; 注释行，
@@ -972,67 +902,144 @@ verify_dns() {
         dig @127.0.0.1 "$TEST_DOMAIN" +time=5 +tries=1 2>&1 | tail -8
         return 1
     fi
-    ip=$(getent hosts "$TEST_DOMAIN" 2>/dev/null | awk 'NR==1 {print $1}')
-    if [ -z "$ip" ]; then
-        err "getent 无法解析 $TEST_DOMAIN（unbound 可能未真正接管）。"
-        return 1
-    fi
-    ok "$TEST_DOMAIN 解析成功：$ip"
+    verify_system_dns || return 1
+    ok "系统 DNS 验证成功：$TEST_DOMAIN"
+}
 
-    if command -v curl >/dev/null 2>&1; then
-        http=$(curl -4 -sL --connect-timeout 8 -o /dev/null \
-            -w '%{http_code}' \
-            https://raw.githubusercontent.com/akile-network/aktools/refs/heads/main/akdns.sh 2>/dev/null)
-        # 不要写成 A && B || C：B 自身返回非 0 时 C 也会执行。
-        if [ "$http" = "200" ]; then
-            ok "GitHub raw 访问成功：HTTP $http"
-        else
-            warn "GitHub raw 返回：HTTP $http"
-        fi
+verify_system_dns() {
+    if command -v getent >/dev/null 2>&1; then
+        getent hosts "$TEST_DOMAIN" >/dev/null 2>&1
+    else
+        dig +short +time=3 +tries=1 "$TEST_DOMAIN" 2>/dev/null | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
     fi
 }
 
+report() {
+    managed=false; local_ok=false; system_ok=false; locked=false; running=false; guarded=false; config_ok=false; healthy=true
+    [ ! -f "$MANAGED_MARKER" ] || managed=true
+    immutable && locked=true
+    unbound_running >/dev/null 2>&1 && running=true
+    dns_probe_ok "$TEST_DOMAIN" && local_ok=true
+    verify_system_dns && system_ok=true
+    if [ "$locked" = true ] || grep -qs 'DNS-SETUP-MANAGED' /etc/dhcpcd.enter-hook /usr/share/udhcpc/default.script /etc/NetworkManager/conf.d/99-dns-setup.conf /etc/resolvconf.conf /etc/systemd/network/*.network.d/99-dns-setup.conf; then guarded=true; fi
+    if unbound-checkconf "$UNBOUND_CONF" >/dev/null 2>&1; then config_ok=true; fi
+    [ "$system_ok" = true ] || healthy=false
+    if [ "$managed" = true ]; then
+        if [ "$local_ok:$running:$config_ok" != true:true:true ] || ! grep -Eq '^nameserver[[:space:]]+127\.0\.0\.1([[:space:]]|$)' /etc/resolv.conf; then healthy=false; fi
+    fi
+    total=$(list_backups | awk 'END{print NR+0}')
+    if [ "${2:-}" = --json ]; then
+        printf '{"version":"%s","init":"%s","managed":%s,"system_dns":%s,"local_dns":%s,"unbound":%s,"config_valid":%s,"immutable":%s,"guard_detected":%s,"backups":%s,"healthy":%s}\n' "$VERSION" "$INIT" "$managed" "$system_ok" "$local_ok" "$running" "$config_ok" "$locked" "$guarded" "$total" "$healthy"
+    else
+        printf 'DNS Setup %s | %s (%s)\n托管=%s 系统解析=%s 本地解析=%s\nUnbound=%s 配置校验=%s immutable=%s 保护标记或锁=%s 备份=%s\n' "$VERSION" "$OS" "$INIT" "$managed" "$system_ok" "$local_ok" "$running" "$config_ok" "$locked" "$guarded" "$total"
+        cat /etc/resolv.conf 2>/dev/null
+        grep 'forward-' "$UNBOUND_CONF" 2>/dev/null || :
+        if [ "$1" = --doctor ]; then
+            if [ "$healthy" != true ]; then warn '请检查系统 nameserver、服务、依赖及上游，必要时 --list-backups 后还原。'; fi
+            if [ "$managed:$guarded" = true:false ]; then warn '未检测到保护，请检查 DHCP 续租后的配置。'; fi
+            if [ "$total" = 0 ]; then warn '未找到历史快照。'; fi
+            if [ -d "$LOCK" ]; then warn "存在写锁：$LOCK"; fi
+        fi
+    fi
+    [ "$healthy" = true ]
+}
+
 apply_dns() {
-    servers="$1"
-    proto="$2"
-    if [ "$DRY_RUN" -eq 1 ]; then
-        info "[dry-run] 以下是将要执行的全部改动，不会写入任何文件："
-        write_unbound_conf "$servers" "$proto" || return 1
-        write_resolv || return 1
-        protect_dhcp
-        info "[dry-run] 不会重启 unbound、不会修改 DHCP 配置。"
-        return 0
+    if [ "$DRY_RUN" = 1 ]; then
+        info '[dry-run] 仅预览，不改系统和持久缓存。'
+        write_unbound_conf "$@" && write_resolv && protect_dhcp
+        return $?
     fi
-    backup_current || return 1
-    # 记录本次改动前的完整状态（resolv.conf / immutable / 标记 / 钩子），
-    # 任何一步失败或中断都要完整退回，不只是恢复一个 resolv.conf。
-    save_pre_state || return 1
-    write_unbound_conf "$servers" "$proto" || {
-        rollback_changes
-        return 1
-    }
-    if ! restart_unbound; then
-        err "unbound 启动失败，正在回滚本次改动..."
-        rollback_changes
-        return 1
+    ROLLBACK_NEEDED=1
+    backup_current && write_unbound_conf "$@" && restart_unbound && write_resolv && protect_dhcp && verify_dns || return 1
+    if [ ! -d "$BASE" ] || { [ -f "$BASE/files$MANAGED_MARKER" ] && [ ! -f "$PRE_STATE_DIR/files$MANAGED_MARKER" ]; }; then
+        if [ -d "$BASE" ]; then mv "$BASE" "$STATE/legacy.$timestamp" || return 1; fi
+        cp -a "$PRE_STATE_DIR" "$STATE/.first.$$" && mv "$STATE/.first.$$" "$BASE" || return 1
     fi
-    write_resolv || {
-        warn "写入 resolv.conf 失败，回滚本次改动..."
-        rollback_changes
-        return 1
-    }
-    protect_dhcp
-    if ! verify_dns; then
-        warn "DNS 验证失败，回滚本次改动..."
-        rollback_changes
-        return 1
-    fi
-    if [ -n "$PRE_STATE_DIR" ] && [ -d "$PRE_STATE_DIR" ]; then
-        rm -rf "$PRE_STATE_DIR" 2>/dev/null || true
-    fi
-    PRE_STATE_DIR=""
     ROLLBACK_NEEDED=0
+    prune_backups
     return 0
+}
+
+restore_dns() {
+    wanted=${1:-}
+    if [ -z "$wanted" ]; then
+        for newest in $(list_backups); do
+            if [ -s "$newest" ] || [ -s "$BACKUP_DIR/state.${newest##*.}/paths" ]; then wanted=${newest##*.}; break; fi
+        done
+    fi
+    printf '%s\n' "$wanted" | grep -Eq '^[0-9]{8}-[0-9]{6}$' || { err '无有效备份时间戳'; return 1; }
+    target_state=$BACKUP_DIR/state.$wanted
+    legacy=$BACKUP_DIR/resolv.conf.$wanted
+    if [ ! -d "$target_state" ] && [ ! -s "$legacy" ]; then err '未找到备份'; return 1; fi
+    save_pre_state && ROLLBACK_NEEDED=1 && backup_current || return 1
+    if [ -d "$target_state" ]; then
+        restore_snapshot "$target_state" || return 1
+    else
+        warn '旧版备份只含配置，没有完整服务快照。'
+        if immutable; then chattr -i /etc/resolv.conf || return 1; fi
+        cp "$legacy" /etc/resolv.conf.new.$$ && mv -f /etc/resolv.conf.new.$$ /etc/resolv.conf || return 1
+        if grep -Eq '^[[:space:]]*nameserver[[:space:]]+(127\.0\.0\.1|::1)([[:space:]]|$)' "$legacy"; then
+            oldconf=$BACKUP_DIR/unbound.conf.$wanted
+            if [ -s "$oldconf" ]; then unbound-checkconf "$oldconf" && cp "$oldconf" "$UNBOUND_CONF" || return 1; fi
+            restart_unbound && touch "$MANAGED_MARKER" && protect_dhcp || return 1
+        else
+            rm -f "$MANAGED_MARKER" || return 1
+            restore_dhcp_guards
+        fi
+    fi
+    verify_system_dns || { err '还原后系统解析失败'; return 1; }
+    ROLLBACK_NEEDED=0
+    prune_backups
+    ok "已还原 $wanted"
+}
+
+uninstall_all() {
+    if [ ! -d "$BASE" ] || [ -f "$BASE/files$MANAGED_MARKER" ]; then
+        err '没有未托管的首次快照（可能已由旧版本接管）。请用 --list-backups 和 --restore 时间戳 恢复，不猜测原有服务状态。'
+        return 1
+    fi
+    save_pre_state && ROLLBACK_NEEDED=1 && backup_current && restore_snapshot "$BASE" && verify_system_dns || return 1
+    ROLLBACK_NEEDED=0
+    rm -f "$NODE_CACHE" "$RAW_IP_CACHE"
+    prune_backups
+    ok '已恢复首次快照并验证系统解析；保留软件包和备份。'
+}
+
+write_action() {
+    lock_write || return 1
+    case "$1" in
+        --restore) restore_dns "${2:-}"; return $? ;;
+        --uninstall) uninstall_all; return $? ;;
+    esac
+    save_pre_state || return 1
+    case "$1" in
+        menu-auto) auto_configure ;;
+        manual) manual_configure ;;
+        *) auto_run ;;
+    esac
+}
+
+auto_run() {
+    ensure_deps && load_akdns_nodes && scan_dns && apply_dns "$CHOSEN_SERVER" "$CHOSEN_PROTO"
+}
+
+run() {
+    RUN_DIR=''
+    PRIMARY_SERVER=''; BACKUP_SERVERS=''
+    trap finish EXIT
+    trap 'on_interrupt' INT TERM HUP
+    case "$1" in
+        --doctor|--status) report "$@" ;;
+        --list-backups) backup_details ;;
+        *)
+            RUN_DIR=$(mktemp -d /tmp/dns-setup.XXXXXX) || exit 1
+            case "$1" in
+                --dry-run) DRY_RUN=1; auto_run ;;
+                --yes|-y) ASSUME_YES=1; write_action --auto ;;
+                *) write_action "$@" ;;
+            esac ;;
+    esac
 }
 
 auto_configure() {
@@ -1052,7 +1059,7 @@ auto_configure() {
 }
 
 manual_configure() {
-    printf "\n请输入 DNS 地址（可输入多个 IPv4，以空格分隔）：\n> "
+    printf "\n请输入 DNS 地址（IPv4 或 IPv6，以空格分隔）：\n> "
     read -r manual_servers
     [ -n "$manual_servers" ] || {
         warn "未输入 DNS，已取消。"
@@ -1081,166 +1088,6 @@ manual_configure() {
     apply_dns "$manual_servers" "$manual_proto"
 }
 
-show_status() {
-    printf "\n========== DNS 当前状态 ==========\n"
-    printf "系统：%s（%s）\n" "$OS" "$INIT"
-    printf "resolv.conf：\n"
-    cat /etc/resolv.conf 2>/dev/null
-    printf "\nunbound："
-    if [ "$INIT" = "openrc" ]; then
-        rc-service unbound status 2>/dev/null | tail -1
-    else
-        systemctl is-active unbound 2>/dev/null || true
-    fi
-    printf "上游配置：\n"
-    grep 'forward-' "$UNBOUND_CONF" 2>/dev/null || true
-    printf "DHCP 托管标记："
-    [ -f "$MANAGED_MARKER" ] && echo "已启用" || echo "未启用"
-    printf "resolv.conf 属性："
-    lsattr /etc/resolv.conf 2>/dev/null | awk '{print $1}'
-    verify_dns
-}
-
-uninstall_all() {
-    # 一键清理：把本脚本所有改动逆序撤销，让系统回到干净状态。
-    # 与 rollback_changes 的区别：这里不需要 pre_state 快照，
-    # 是「不管之前怎样，把本项目痕迹全清掉」的语义。
-    info "开始卸载 dns-setup 的全部改动..."
-
-    chattr -i /etc/resolv.conf 2>/dev/null || true
-
-    # 1) 恢复 resolv.conf：优先用最近一份非空、且不指向本机 unbound 的备份
-    restored=0
-    for f in $(list_backups resolv.conf); do
-        [ -s "$f" ] || continue
-        if grep -qE '^[[:space:]]*nameserver[[:space:]]+(127\.0\.0\.1|::1)' "$f" 2>/dev/null; then
-            continue
-        fi
-        if cp "$f" /etc/resolv.conf 2>/dev/null; then
-            ok "已从备份恢复 /etc/resolv.conf：$f"
-            restored=1
-            break
-        fi
-    done
-    if [ "$restored" -eq 0 ]; then
-        warn "未找到可用的原始 resolv.conf 备份。"
-        if [ -f "$RESOLV_LINK_SAVE" ]; then
-            target=$(cat "$RESOLV_LINK_SAVE" 2>/dev/null)
-            if [ -n "$target" ]; then
-                rm -f /etc/resolv.conf 2>/dev/null
-                ln -sf "$target" /etc/resolv.conf 2>/dev/null &&
-                    info "已恢复符号链接 -> $target"
-            fi
-        fi
-        # 没有任何备份时留一个公共 DNS 兜底，避免直接断网
-        if ! grep -qE '^[[:space:]]*nameserver' /etc/resolv.conf 2>/dev/null; then
-            printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf 2>/dev/null || true
-            warn "已写入公共 DNS 兜底（1.1.1.1 / 8.8.8.8），请自行改为期望值。"
-        fi
-    fi
-
-    # 2) 撤销 DHCP / DNS 管理器保护
-    restore_dhcp_guards
-
-    # 3) 停止 unbound 并移除开机自启
-    if [ "$INIT" = "openrc" ]; then
-        rc-service unbound stop >/dev/null 2>&1 || true
-        rc-update del unbound default >/dev/null 2>&1 || true
-    elif [ "$INIT" = "systemd" ]; then
-        systemctl disable --now unbound >/dev/null 2>&1 || true
-        # 被 protect_dhcp 停用的 systemd-resolved 需要恢复
-        if [ -f /etc/systemd/resolved.conf ] ||
-            command -v systemd-resolved >/dev/null 2>&1; then
-            systemctl enable --now systemd-resolved >/dev/null 2>&1 || true
-            info "已重新启用 systemd-resolved。"
-        fi
-    fi
-
-    # 4) 清理标记与缓存（不删备份，历史可供 --restore 使用）
-    rm -f "$MANAGED_MARKER" 2>/dev/null || true
-    rm -f "$NODE_CACHE" "$RAW_IP_CACHE" "$RESOLV_LINK_SAVE" 2>/dev/null || true
-
-    # 5) 验证最终可用性
-    if wait_dns_ready; then
-        ok "卸载完成，当前 DNS 可正常解析。"
-    else
-        warn "卸载完成，但当前 DNS 无法解析，请手动检查 /etc/resolv.conf。"
-    fi
-    info "备份目录未删除：$BACKUP_DIR（如需清空请手动 rm -rf）"
-    return 0
-}
-
-restore_dns() {
-    # 按时间戳配对：同一 timestamp 的 resolv.conf 与 unbound.conf 属于同一次备份，
-    # 分别取各自最新会导致跨时间点错配。
-    latest=""
-    # 备份文件名内嵌 YYYYmmdd-HHMMSS，字典序即时间序；
-    # 不用 ls -t：同一秒内创建的多个备份 mtime 相同，ls -t 会退化成目录序。
-    for f in $(ls -1 "$BACKUP_DIR"/resolv.conf.* 2>/dev/null | sort -r); do
-        # 跳过空备份：cp 失败或原文件为空时会留下 0 字节文件，
-        # 还原它等于把系统 DNS 清空。
-        if [ ! -s "$f" ]; then
-            warn "跳过空备份文件：$f"
-            continue
-        fi
-        latest="$f"
-        break
-    done
-    if [ -z "$latest" ]; then
-        err "没有找到可还原的 DNS 备份。"
-        return 1
-    fi
-
-    stamp=${latest##*resolv.conf.}
-    chattr -i /etc/resolv.conf 2>/dev/null || true
-    cp "$latest" /etc/resolv.conf || return 1
-
-    # 还原与本次 resolv.conf 同一时间戳的 unbound 配置
-    latest_u="$BACKUP_DIR/unbound.conf.$stamp"
-    if [ -f "$latest_u" ] && [ -s "$latest_u" ] && [ -f "$UNBOUND_CONF" ]; then
-        cp "$latest_u" "$UNBOUND_CONF" 2>/dev/null &&
-            info "已还原 unbound 配置：$latest_u"
-    fi
-
-    # 判断还原后的 resolv.conf 是否仍依赖本地 unbound（127.0.0.1/::1）。
-    # 若仍指向本地 unbound 却停止服务，会导致 DNS 全面中断。
-    if grep -qE '^nameserver[[:space:]]+(127\.0\.0\.1|::1)' /etc/resolv.conf 2>/dev/null; then
-        info "备份中的 resolv.conf 仍指向本地 unbound，保持 unbound 运行并继续托管。"
-        touch "$MANAGED_MARKER" 2>/dev/null || true
-        chattr +i /etc/resolv.conf 2>/dev/null || true
-        if [ "$INIT" = "openrc" ]; then
-            rc-service unbound restart >/dev/null 2>&1 || rc-service unbound start >/dev/null 2>&1 || true
-            rc-update add unbound default >/dev/null 2>&1 || true
-        elif [ "$INIT" = "systemd" ]; then
-            systemctl restart unbound >/dev/null 2>&1 || systemctl enable --now unbound >/dev/null 2>&1 || true
-        fi
-    elif [ "$INIT" = "openrc" ]; then
-        rc-service unbound stop >/dev/null 2>&1 || true
-        rc-update del unbound default >/dev/null 2>&1 || true
-        # 还原成不依赖本地 unbound 的静态 DNS 后，必须一并撤销托管状态，
-        # 否则 MANAGED_MARKER 和 udhcpc 插桩还在，DHCP 会被永久屏蔽：
-        # 换机房/换子网/续租拿到新 DNS 全部失效，且没有任何报错。
-        rm -f "$MANAGED_MARKER" 2>/dev/null || true
-        restore_dhcp_guards
-        info "已撤销 DNS 托管标记与 DHCP 保护。"
-    elif [ "$INIT" = "systemd" ]; then
-        systemctl disable --now unbound >/dev/null 2>&1 || true
-        rm -f "$MANAGED_MARKER" 2>/dev/null || true
-        restore_dhcp_guards
-        info "已撤销 DNS 托管标记与 DHCP 保护。"
-    fi
-    ok "已还原 DNS：$latest"
-    cat /etc/resolv.conf
-    # 备份记录的是当时的状态，当时可能本身就是不可用的（例如上游已下线），
-    # 还原成功不等于 DNS 可用，必须实测后如实提示。
-    if wait_dns_ready; then
-        ok "还原后解析正常。"
-    else
-        warn "还原后仍无法解析：该备份对应的上游可能已失效。"
-        warn "可重新运行 --auto 测速并应用可用节点。"
-    fi
-}
-
 menu() {
     require_tty
     while true; do
@@ -1260,10 +1107,10 @@ menu() {
             return 0
         }
         case "$choice" in
-            1) auto_configure; pause ;;
-            2) manual_configure; pause ;;
-            3) show_status; pause ;;
-            4) restore_dns; pause ;;
+            1) (run menu-auto); pause ;;
+            2) (run manual); pause ;;
+            3) (run --status); pause ;;
+            4) (run --restore); pause ;;
             0) printf "已退出。\n"; return 0 ;;
             *) warn "无效选择，请输入 0-4。"; sleep 1 ;;
         esac
@@ -1272,59 +1119,14 @@ menu() {
 
 detect_system
 require_root
-# apply_dns 中途被 Ctrl+C / SSH 断开 / timeout 杀掉时，必须回滚，
-# 否则可能停在「unbound.conf 已换新、resolv.conf 还是旧值」的半成品态。
-trap 'on_interrupt' INT TERM
-case "${1:-}" in
-    --auto)
-        PRIMARY_SERVER=""
-        BACKUP_SERVERS=""
-        ensure_deps &&
-        load_akdns_nodes &&
-        scan_dns &&
-        PRIMARY_SERVER="$CHOSEN_SERVER" &&
-        apply_dns "$CHOSEN_SERVER" "$CHOSEN_PROTO"
-        exit $?
-        ;;
-    --status)
-        show_status
-        exit $?
-        ;;
-    --restore)
-        restore_dns
-        exit $?
-        ;;
-    --uninstall)
-        uninstall_all
-        exit $?
-        ;;
-    --yes|-y)
-        ASSUME_YES=1
-        PRIMARY_SERVER=""
-        BACKUP_SERVERS=""
-        ensure_deps &&
-        load_akdns_nodes &&
-        scan_dns &&
-        PRIMARY_SERVER="$CHOSEN_SERVER" &&
-        apply_dns "$CHOSEN_SERVER" "$CHOSEN_PROTO"
-        exit $?
-        ;;
-    --dry-run)
-        DRY_RUN=1
-        PRIMARY_SERVER=""
-        BACKUP_SERVERS=""
-        ensure_deps &&
-        load_akdns_nodes &&
-        scan_dns &&
-        PRIMARY_SERVER="$CHOSEN_SERVER" &&
-        apply_dns "$CHOSEN_SERVER" "$CHOSEN_PROTO"
-        exit $?
-        ;;
-    "")
-        menu
-        ;;
-    *)
-        printf "用法：%s [--auto|--yes|--status|--restore|--uninstall|--dry-run]\n" "$0"
-        exit 2
-        ;;
+
+for number in "$COUNT" "$TIMEOUT" "$CACHE_MIN_TTL" "$BACKUP_KEEP"; do
+    case "$number" in ''|*[!0-9]*|0?*|??????*) err '参数必须为十进制非负整数'; exit 2;; esac
+done
+[ "$COUNT" -gt 0 ] && [ "$COUNT" -le 20 ] && [ "$TIMEOUT" -gt 0 ] && [ "$TIMEOUT" -le 60 ] && [ "$CACHE_MIN_TTL" -le 86400 ] || exit 2
+case "$#:${1:-}:${2:-}" in
+    0::) menu ;;
+    1:--version:) echo "$VERSION" ;;
+    1:--auto:|1:--yes:|1:-y:|1:--dry-run:|1:--restore:|1:--uninstall:|1:--list-backups:|1:--status:|1:--doctor:|2:--doctor:--json|2:--status:--json|2:--restore:*) run "$@" ;;
+    *) printf '用法：%s [--auto|--yes|--dry-run|--status [--json]|--doctor [--json]|--list-backups|--restore [时间戳]|--uninstall|--version]\n' "$0"; exit 2 ;;
 esac

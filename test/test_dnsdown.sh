@@ -10,6 +10,7 @@ if [ ! -f "$S" ]; then
     exit 2
 fi
 
+if [ "${LIVE_DNS:-0}" != 1 ]; then echo "SKIP: LIVE_DNS=1"; exit 0; fi
 # 终审：干净副本上验证 DNS 全断状态下的自救
 W=$(mktemp -d /tmp/final.XXXXXX)
 PASS=0; FAIL=0

@@ -1,0 +1,21 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify version, run tests and attach checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(sudo sh dns-setup.sh --version)"
+          shellcheck -S warning dns-setup.sh
+          sh test/run.sh
+          docker run --rm -v "$PWD:/src:ro" -w /src alpine:3.21 sh test/run.sh
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" dns-setup.sh SHA256SUMS --verify-tag --generate-notes

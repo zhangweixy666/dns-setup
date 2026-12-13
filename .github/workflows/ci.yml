@@ -1,0 +1,18 @@
+name: DNS setup
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck and dash
+        run: |
+          shellcheck -S warning dns-setup.sh
+          for f in dns-setup.sh test/*.sh; do dash -n "$f"; done
+          dash test/run.sh
+      - name: Alpine ash
+        run: docker run --rm -v "$PWD:/src:ro" -w /src alpine:3.21 sh -ec 'for f in dns-setup.sh test/*.sh; do sh -n "$f"; done; sh test/run.sh'
+      - name: Check stable artifact
+        run: sha256sum -c SHA256SUMS
