@@ -1,11 +1,11 @@
 #!/bin/sh
 # dns-setup.sh - 通用 DNS 配置工具
-# 版本：2.7.0
-# 自动从 AKDNS 官方脚本读取节点；每个节点测速 2 次（节点间并发）
+# 版本：2.8.0
+# 自动从 AKDNS 官方脚本读取节点；每协议默认测速 3 次（分批并发）
 # 支持 Alpine/openrc、Debian/Ubuntu/systemd，防止 DHCP 覆盖 resolv.conf
 # v2.2.0 新增：验证失败自动回滚、手动输入 IPv4 校验、并发测速、unbound.conf 一并还原
 
-VERSION="2.7.0"
+VERSION="2.8.0"
 AKDNS_URL="https://raw.githubusercontent.com/akile-network/aktools/refs/heads/main/akdns.sh"
 UNBOUND_CONF="/etc/unbound/unbound.conf"
 BACKUP_DIR="/var/lib/dns-setup/backup"
@@ -18,15 +18,53 @@ DRY_RUN=0
 ASSUME_YES=0
 NODE_CACHE="/var/lib/dns-setup/nodes.cache"
 BACKUP_KEEP="${BACKUP_KEEP:-10}"
-# 以下三项可由环境变量覆盖，便于 CDN/故障转移等场景调优：
+# 以下各项可由环境变量覆盖，便于 CDN/故障转移等场景调优：
 #   CACHE_MIN_TTL  —— 强制最小缓存时间。CDN 调度/DDNS 场景应调小（如 60）。
 #   SCAN_TIMEOUT   —— 单次探测超时秒数。繁忙 VPS 上 1s 容易把好节点判死。
 #   SCAN_COUNT     —— 每个节点每协议采样次数。2 次取平均噪声偏大。
 TEST_DOMAIN="${TEST_DOMAIN:-www.google.com}"
-CACHE_MIN_TTL="${CACHE_MIN_TTL:-3600}"
-COUNT="${SCAN_COUNT:-2}"
+CACHE_MIN_TTL="${CACHE_MIN_TTL:-0}"
+COUNT="${SCAN_COUNT:-3}"
 TIMEOUT="${SCAN_TIMEOUT:-1}"
 DNS_LIST=""
+PROTOCOL=auto
+MANUAL=''
+SHOW_DIFF=0
+BENCH=0
+MSG_MB=4
+RR_MB=8
+
+memory_mb() {
+    # Take the lowest visible host / cgroup v1 / v2 limit.
+    {
+        awk '/^MemTotal:/{print $2*1024}' /proc/meminfo 2>/dev/null
+        for family in v2 v1; do
+            if [ "$family" = v2 ]; then
+                base=/sys/fs/cgroup; name=memory.max
+                rel=$(awk -F: '$1==0 {print $3; exit}' /proc/self/cgroup 2>/dev/null)
+            else
+                base=/sys/fs/cgroup/memory; name=memory.limit_in_bytes
+                rel=$(awk -F: '$2 ~ /(^|,)memory(,|$)/ {print $3; exit}' /proc/self/cgroup 2>/dev/null)
+            fi
+            case "$rel" in *..*) rel='';; esac
+            dir=$base${rel%/}
+            while :; do
+                if [ -r "$dir/$name" ]; then cat "$dir/$name"; fi
+                [ "$dir" != "$base" ] || break
+                dir=${dir%/*}
+            done
+        done
+    } | awk '$1+0>0 && (!m || $1+0<m){m=$1+0} END{print (m ? int(m/1048576) : 256)}'
+}
+
+resource_profile() {
+    if [ "$1" -le 256 ]; then MSG_MB=2; default_jobs=4
+    elif [ "$1" -le 512 ]; then MSG_MB=4; default_jobs=6
+    elif [ "$1" -le 1024 ]; then MSG_MB=8; default_jobs=6
+    else MSG_MB=16; default_jobs=8; fi
+    RR_MB=$((MSG_MB*2))
+    SCAN_PARALLEL=${SCAN_PARALLEL:-$default_jobs}
+}
 
 G='\033[0;32m'
 Y='\033[1;33m'
@@ -48,15 +86,8 @@ require_root() {
 }
 
 ask_yes() {
-    # 返回 0=确认，1=拒绝。stdin 结束（EOF）时默认拒绝，
-    # 避免在管道/无人值守场景下静默应用配置。
-    if ! read -r answer; then
-        answer="n"
-    fi
-    case "$answer" in
-        n|N|no|NO) return 1 ;;
-        *) return 0 ;;
-    esac
+    read -r answer || return 1
+    case "$answer" in y|Y|yes|YES) return 0;; *) return 1;; esac
 }
 
 require_tty() {
@@ -85,7 +116,7 @@ missing_deps() {
     for dep in unbound unbound-checkconf dig; do
         command -v "$dep" >/dev/null 2>&1 || echo "$dep"
     done
-    command -v wget >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 || echo 'wget/curl'
+    [ -n "$MANUAL" ] || command -v wget >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 || echo 'wget/curl'
 }
 install_deps() {
     case "$INIT" in
@@ -177,6 +208,8 @@ valid_ip6() {
     # 严格校验 IPv6：必须是 8 组 hex（允许 :: 压缩一次），或 IPv4 映射地址。
     # 旧实现 ^[0-9A-Fa-f:]+$ 会放行 ":::::"、"12345::" 这类非法地址。
     case "$1" in
+        ::ffff:*.*) valid_ip "${1#::ffff:}"; return $? ;;
+        *:::*|:[!:]*|*[!:]:) return 1 ;;
         *:*) ;;
         *) return 1 ;;
     esac
@@ -185,7 +218,6 @@ valid_ip6() {
     printf '%s\n' "$1" | awk '
         {
             s = $0
-            if (s ~ /^::ffff:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { exit 0 }
             if (s ~ /[^0-9A-Fa-f:]/) exit 1
             n = split(s, g, ":")
             cnt = 0
@@ -212,43 +244,57 @@ valid_ip6() {
 valid_ip() {
     # 校验 IPv4：4 段数字，每段 0-255
     printf '%s\n' "$1" | awk -F. '
-        NF==4 { ok=1; for(i=1;i<=4;i++){ if($i !~ /^[0-9]+$/ || $i+0 < 0 || $i+0 > 255) ok=0 } }
+        NF==4 { ok=1; for(i=1;i<=4;i++){ if($i !~ /^[0-9]+$/ || length($i)>3 || $i+0 < 0 || $i+0 > 255) ok=0 } }
         END { exit (ok==1) ? 0 : 1 }
     '
 }
 
 measure_dns() {
     sum=0; valid=0; i=0
+    # +notcp alone can silently retry truncated answers over TCP.
+    if [ "$2" = +notcp ]; then set -- "$1" +notcp +ignore; fi
     while [ "$i" -lt "$COUNT" ]; do
-        query_time=$(dig "@$1" "$TEST_DOMAIN" "$2" +stats +time="$TIMEOUT" +tries=1 2>/dev/null |
-            awk '/status: NOERROR,/{ok=1} /ANSWER: [1-9]/{answer=1} /Query time:/{if(ok && answer) print $4}')
+        query_time=$(dig -r "@$1" "$TEST_DOMAIN" A "$2" ${3:+"$3"} +stats +time="$TIMEOUT" +tries=1 2>/dev/null |
+            awk '/status: NOERROR,/{ok=1} /ANSWER: [1-9]/{answer=1}
+                 /flags:.*[ ;]tc[ ;]/{truncated=1}
+                 /Query time:/{if(ok && answer && !truncated) print $4}')
         case "$query_time" in ''|*[!0-9]*) ;; *) sum=$((sum+query_time)); valid=$((valid+1));; esac
         i=$((i+1))
     done
     if [ "$valid" -gt 0 ]; then printf '%d %d\n' "$valid" "$((sum/valid))"; else echo '0 0'; fi
 }
 
+rank_dns() {
+    # Compare both protocols globally. Only break exact ties in favour of UDP.
+    awk -v proto="${PROTOCOL:-auto}" '
+        $2>0 && proto!="tcp" {print $2,$3,0,"udp",$1}
+        $4>0 && proto!="udp" {print $4,$5,1,"tcp",$1}' "$1" |
+        LC_ALL=C sort -k1,1nr -k2,2n -k3,3n -k5,5 > "$RUN_DIR/ranking" || return 1
+    if ! read -r hits ms _tie CHOSEN_PROTO CHOSEN_SERVER < "$RUN_DIR/ranking"; then
+        err '所选协议无可用节点'; return 1
+    fi
+    BACKUP_SERVERS=$(awk -v p="$CHOSEN_PROTO" -v c="$COUNT" -v first="$CHOSEN_SERVER" '
+        $4==p && $5!=first && 2*$1>c && !seen[$5]++ {print $5; if(++n==3) exit}' "$RUN_DIR/ranking")
+    ok "按成功率、延迟、同分优先 UDP：$CHOSEN_SERVER ($CHOSEN_PROTO) $hits/$COUNT ${ms}ms"
+    if [ $((hits*2)) -le "$COUNT" ]; then warn '最佳节点成功率不超过一半，请检查网络。'; fi
+}
+
 scan_dns() {
     scan_file="$RUN_DIR/scan"
     : > "$scan_file" || return 1
+    batch=0
     for dns in $DNS_LIST; do
         (
             udp=$(measure_dns "$dns" +notcp)
             tcp=$(measure_dns "$dns" +tcp)
             printf '%s %s %s\n' "$dns" "$udp" "$tcp" >> "$scan_file"
         ) &
+        batch=$((batch+1))
+        if [ "$batch" -ge "${SCAN_PARALLEL:-6}" ]; then wait; batch=0; fi
     done
     wait
     awk -v c="$COUNT" '{printf "%s  UDP %d/%d %dms  TCP %d/%d %dms\n",$1,$2,c,$3,$4,c,$5}' "$scan_file"
-    for CHOSEN_PROTO in udp tcp; do
-        ranked=$(awk -v p="$CHOSEN_PROTO" '{k=(p=="udp"?2:4); if($k>0) print $k,$(k+1),$1}' "$scan_file" | sort -k1,1nr -k2,2n -k3,3)
-        [ -n "$ranked" ] || continue
-        CHOSEN_SERVER=$(echo "$ranked" | awk 'NR==1{print $3}')
-        BACKUP_SERVERS=$(echo "$ranked" | awk 'NR>1 && NR<=4{print $3}')
-        ok "按成功次数、平均延迟选择 $CHOSEN_SERVER ($CHOSEN_PROTO)"
-        return 0
-    done
-    err 'UDP/TCP 无可用节点'; return 1
+    rank_dns "$scan_file"
 }
 
 write_unbound_conf() {
@@ -289,10 +335,8 @@ server:
     prefetch: yes
     cache-min-ttl: $CACHE_MIN_TTL
     cache-max-ttl: 86400
-    msg-cache-size: 16m
-    msg-cache-slabs: 8
-    rrset-cache-size: 32m
-    rrset-cache-slabs: 8
+    msg-cache-size: ${MSG_MB}m
+    rrset-cache-size: ${RR_MB}m
     outgoing-num-tcp: 8
     infra-cache-min-rtt: 50
     infra-cache-max-rtt: 1000
@@ -330,7 +374,11 @@ CONF
     fi
     if [ "$DRY_RUN" -eq 1 ]; then
         info "[dry-run] 将写入 $UNBOUND_CONF："
-        sed 's/^/    | /' "$tmp_conf"
+        if [ "$SHOW_DIFF" = 1 ]; then
+            show_diff "$UNBOUND_CONF" "$tmp_conf" || return 1
+        else
+            sed 's/^/    | /' "$tmp_conf"
+        fi
         rm -f "$tmp_conf"
         CLEANUP_TMP=""
         return 0
@@ -620,6 +668,7 @@ STATE=/var/lib/dns-setup
 BASE=$STATE/original
 LOCK=$STATE/lock
 LOCKED=0
+PENDING=''
 
 lock_write() {
     (umask 077; mkdir -p "$STATE") && chmod 700 "$STATE" || return 1
@@ -745,10 +794,15 @@ finish() {
     result=$?
     trap - EXIT
     if [ "$ROLLBACK_NEEDED" = 1 ]; then rollback_changes; [ "$result" != 0 ] || result=1; fi
+    if [ -n "$PENDING" ] && [ -d "$PENDING" ]; then
+        if mv "$PENDING" "$BACKUP_DIR/failed.$timestamp"; then
+            prune_archive "$BACKUP_DIR/failed"
+        else warn "请检查暂存目录：$PENDING"; fi
+    fi
     if [ "$ROLLBACK_NEEDED" = 0 ] && [ -n "$PRE_STATE_DIR" ]; then rm -rf "$PRE_STATE_DIR"; fi
     if [ -n "$CLEANUP_TMP" ]; then rm -f "$CLEANUP_TMP"; fi
     if [ -n "${RUN_DIR:-}" ]; then rm -rf "$RUN_DIR"; fi
-    if [ "$LOCKED" = 1 ]; then rm -rf "$STATE/.first.$$" "$BACKUP_DIR/.stage.$$"; rm -f "$LOCK/pid"; rmdir "$LOCK"; fi
+    if [ "$LOCKED" = 1 ]; then rm -rf "$STATE/.first.$$"; rm -f "$LOCK/pid"; rmdir "$LOCK"; fi
     exit "$result"
 }
 
@@ -766,15 +820,54 @@ list_backups() {
 backup_current() {
     mkdir -p "$BACKUP_DIR" || return 1
     timestamp=$(date +%Y%m%d-%H%M%S)
-    while [ -e "$BACKUP_DIR/state.$timestamp" ] || [ -e "$BACKUP_DIR/resolv.conf.$timestamp" ] || [ -e "$BACKUP_DIR/unbound.conf.$timestamp" ]; do
+    while [ -e "$BACKUP_DIR/failed.$timestamp" ] || [ -e "$STATE/original.$timestamp" ] || [ -e "$BACKUP_DIR/state.$timestamp" ] || [ -e "$BACKUP_DIR/resolv.conf.$timestamp" ] || [ -e "$BACKUP_DIR/unbound.conf.$timestamp" ]; do
         sleep 1; timestamp=$(date +%Y%m%d-%H%M%S)
     done
-    cp -a "$PRE_STATE_DIR" "$BACKUP_DIR/.stage.$$" && mv "$BACKUP_DIR/.stage.$$" "$BACKUP_DIR/state.$timestamp" || return 1
-    info "备份：$timestamp"
+    PENDING=$(mktemp -d "$BACKUP_DIR/.stage.XXXXXX") || return 1
+    cp -a "$PRE_STATE_DIR/." "$PENDING/" || return 1
+    info "暂存快照：$timestamp"
+}
+
+# Publish history only after verification. The old baseline remains recoverable
+# even if the final rename fails. Never replace it on managed -> managed edits.
+commit_snapshot() {
+    rotate=0
+    if [ ! -f "$PRE_STATE_DIR/files$MANAGED_MARKER" ] && [ -f "$MANAGED_MARKER" ]; then
+        cp -a "$PRE_STATE_DIR" "$STATE/.first.$$" || return 1
+        rotate=1
+    fi
+    trap '' INT TERM HUP
+    if [ "$rotate" = 1 ]; then
+        if [ -d "$BASE" ]; then mv "$BASE" "$STATE/original.$timestamp" || return 1; fi
+        if ! mv "$STATE/.first.$$" "$BASE"; then
+            if [ -d "$STATE/original.$timestamp" ]; then mv "$STATE/original.$timestamp" "$BASE" || err '旧基线请从归档恢复'; fi
+            return 1
+        fi
+    fi
+    if ! mv "$PENDING" "$BACKUP_DIR/state.$timestamp"; then
+        if [ "$rotate" = 1 ] && mv "$BASE" "$STATE/.first.$$" && [ -d "$STATE/original.$timestamp" ]; then
+            mv "$STATE/original.$timestamp" "$BASE" || err '旧基线请从归档恢复'
+        fi
+        return 1
+    fi
+    PENDING=''; ROLLBACK_NEEDED=0
+    ok "已提交备份：$timestamp"
+    prune_backups
+    return 0
+}
+
+prune_archive() {
+    [ "$BACKUP_KEEP" -gt 0 ] || return 0
+    n=0
+    for suffix in $(for item in "$1".*; do echo "${item##*.}"; done | grep -E '^[0-9]{8}-[0-9]{6}$' | sort -r); do
+        n=$((n+1)); [ "$n" -le "$BACKUP_KEEP" ] || rm -rf "$1.$suffix"
+    done
+    return 0
 }
 
 prune_backups() {
     [ "$BACKUP_KEEP" -gt 0 ] || return 0
+    prune_archive "$STATE/original"
     n=0
     for b in $(list_backups); do
         n=$((n+1)); [ "$n" -gt "$BACKUP_KEEP" ] || continue
@@ -882,36 +975,43 @@ dns_probe_ok() {
         grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9A-Fa-f:]*[0-9A-Fa-f:]+:[0-9A-Fa-f:]*$'
 }
 
-wait_dns_ready() {
-    # 等待 unbound 准备好并能解析，最多 10 秒
-    i=0
-    while [ "$i" -lt 10 ]; do
-        if dns_probe_ok "$TEST_DOMAIN"; then
-            return 0
-        fi
-        i=$((i + 1))
-        sleep 1
+# The benchmark always uses the same name; verification allows fallback.
+probe_any() {
+    for domain in "$TEST_DOMAIN" www.cloudflare.com example.org; do
+        if "$1" "$domain"; then PROBE_DOMAIN=$domain; return 0; fi
     done
-    return 1
+    PROBE_DOMAIN=''; return 1
 }
+
+system_probe() {
+    if command -v getent >/dev/null 2>&1; then
+        getent hosts "$1" >/dev/null 2>&1
+    else
+        dig +short +time=3 +tries=1 "$1" 2>/dev/null | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+    fi
+}
+
+verify_system_dns() { probe_any system_probe; }
 
 verify_dns() {
-    info "正在验证系统 DNS..."
-    if ! wait_dns_ready; then
-        err "系统 DNS 解析失败。"
-        dig @127.0.0.1 "$TEST_DOMAIN" +time=5 +tries=1 2>&1 | tail -8
-        return 1
+    info '正在分别验证本地和系统 DNS...'
+    tries=0
+    until probe_any dns_probe_ok; do
+        tries=$((tries+1))
+        if [ "$tries" -ge 3 ]; then err '所有测试域名本地解析失败'; return 1; fi
+        sleep 1
+    done
+    local_domain=$PROBE_DOMAIN
+    verify_system_dns || { err '所有测试域名系统解析失败'; return 1; }
+    if [ "$local_domain" != "$TEST_DOMAIN" ] || [ "$PROBE_DOMAIN" != "$TEST_DOMAIN" ]; then
+        warn '首选测试域名异常，已通过备用域名验证。'
     fi
-    verify_system_dns || return 1
-    ok "系统 DNS 验证成功：$TEST_DOMAIN"
+    ok "验证通过：本地=$local_domain 系统=$PROBE_DOMAIN"
 }
 
-verify_system_dns() {
-    if command -v getent >/dev/null 2>&1; then
-        getent hosts "$TEST_DOMAIN" >/dev/null 2>&1
-    else
-        dig +short +time=3 +tries=1 "$TEST_DOMAIN" 2>/dev/null | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
-    fi
+show_diff() {
+    old=$1; [ -f "$old" ] || old=/dev/null
+    diff -u "$old" "$2" || [ "$?" = 1 ]
 }
 
 report() {
@@ -919,8 +1019,12 @@ report() {
     [ ! -f "$MANAGED_MARKER" ] || managed=true
     immutable && locked=true
     unbound_running >/dev/null 2>&1 && running=true
-    dns_probe_ok "$TEST_DOMAIN" && local_ok=true
+    probe_any dns_probe_ok && local_ok=true
+    local_domain=$PROBE_DOMAIN
     verify_system_dns && system_ok=true
+    fallback=false
+    if [ "$system_ok" = true ] && [ "$PROBE_DOMAIN" != "$TEST_DOMAIN" ]; then fallback=true; fi
+    if [ "$managed:$local_ok" = true:true ] && [ "$local_domain" != "$TEST_DOMAIN" ]; then fallback=true; fi
     if [ "$locked" = true ] || grep -qs 'DNS-SETUP-MANAGED' /etc/dhcpcd.enter-hook /usr/share/udhcpc/default.script /etc/NetworkManager/conf.d/99-dns-setup.conf /etc/resolvconf.conf /etc/systemd/network/*.network.d/99-dns-setup.conf; then guarded=true; fi
     if unbound-checkconf "$UNBOUND_CONF" >/dev/null 2>&1; then config_ok=true; fi
     [ "$system_ok" = true ] || healthy=false
@@ -929,9 +1033,11 @@ report() {
     fi
     total=$(list_backups | awk 'END{print NR+0}')
     if [ "${2:-}" = --json ]; then
-        printf '{"version":"%s","init":"%s","managed":%s,"system_dns":%s,"local_dns":%s,"unbound":%s,"config_valid":%s,"immutable":%s,"guard_detected":%s,"backups":%s,"healthy":%s}\n' "$VERSION" "$INIT" "$managed" "$system_ok" "$local_ok" "$running" "$config_ok" "$locked" "$guarded" "$total" "$healthy"
+        printf '{"version":"%s","init":"%s","managed":%s,"system_dns":%s,"local_dns":%s,"unbound":%s,"config_valid":%s,"immutable":%s,"guard_detected":%s,"backups":%s,"fallback_used":%s,"healthy":%s}\n' "$VERSION" "$INIT" "$managed" "$system_ok" "$local_ok" "$running" "$config_ok" "$locked" "$guarded" "$total" "$fallback" "$healthy"
     else
         printf 'DNS Setup %s | %s (%s)\n托管=%s 系统解析=%s 本地解析=%s\nUnbound=%s 配置校验=%s immutable=%s 保护标记或锁=%s 备份=%s\n' "$VERSION" "$OS" "$INIT" "$managed" "$system_ok" "$local_ok" "$running" "$config_ok" "$locked" "$guarded" "$total"
+        printf '验证域名：系统=%s 本地=%s\n' "${PROBE_DOMAIN:--}" "${local_domain:--}"
+        if [ "$fallback" = true ]; then warn '首选域名异常，备用域名解析正常。'; fi
         cat /etc/resolv.conf 2>/dev/null
         grep 'forward-' "$UNBOUND_CONF" 2>/dev/null || :
         if [ "$1" = --doctor ]; then
@@ -947,18 +1053,17 @@ report() {
 apply_dns() {
     if [ "$DRY_RUN" = 1 ]; then
         info '[dry-run] 仅预览，不改系统和持久缓存。'
-        write_unbound_conf "$@" && write_resolv && protect_dhcp
+        write_unbound_conf "$@" || return 1
+        if [ "$SHOW_DIFF" = 1 ]; then
+            { echo 'nameserver 127.0.0.1'; grep -E '^[[:space:]]*(search|domain)[[:space:]]+' /etc/resolv.conf || :; echo 'options timeout:1 attempts:2'; } > "$RUN_DIR/resolv.conf" || return 1
+            show_diff /etc/resolv.conf "$RUN_DIR/resolv.conf" || return 1
+        fi
+        write_resolv && protect_dhcp
         return $?
     fi
     ROLLBACK_NEEDED=1
     backup_current && write_unbound_conf "$@" && restart_unbound && write_resolv && protect_dhcp && verify_dns || return 1
-    if [ ! -d "$BASE" ] || { [ -f "$BASE/files$MANAGED_MARKER" ] && [ ! -f "$PRE_STATE_DIR/files$MANAGED_MARKER" ]; }; then
-        if [ -d "$BASE" ]; then mv "$BASE" "$STATE/legacy.$timestamp" || return 1; fi
-        cp -a "$PRE_STATE_DIR" "$STATE/.first.$$" && mv "$STATE/.first.$$" "$BASE" || return 1
-    fi
-    ROLLBACK_NEEDED=0
-    prune_backups
-    return 0
+    commit_snapshot
 }
 
 restore_dns() {
@@ -968,6 +1073,7 @@ restore_dns() {
             if [ -s "$newest" ] || [ -s "$BACKUP_DIR/state.${newest##*.}/paths" ]; then wanted=${newest##*.}; break; fi
         done
     fi
+    case "$wanted" in *[!0-9-]*) err '无效备份时间戳'; return 1;; esac
     printf '%s\n' "$wanted" | grep -Eq '^[0-9]{8}-[0-9]{6}$' || { err '无有效备份时间戳'; return 1; }
     target_state=$BACKUP_DIR/state.$wanted
     legacy=$BACKUP_DIR/resolv.conf.$wanted
@@ -989,103 +1095,143 @@ restore_dns() {
         fi
     fi
     verify_system_dns || { err '还原后系统解析失败'; return 1; }
-    ROLLBACK_NEEDED=0
-    prune_backups
+    commit_snapshot || return 1
     ok "已还原 $wanted"
 }
 
 uninstall_all() {
+    [ -f "$MANAGED_MARKER" ] || { err '当前未托管，无需卸载。'; return 1; }
     if [ ! -d "$BASE" ] || [ -f "$BASE/files$MANAGED_MARKER" ]; then
-        err '没有未托管的首次快照（可能已由旧版本接管）。请用 --list-backups 和 --restore 时间戳 恢复，不猜测原有服务状态。'
+        err '没有未托管的本周期原始快照（可能已由旧版本接管）。请用 --list-backups 和 --restore 时间戳 恢复，不猜测原有服务状态。'
         return 1
     fi
     save_pre_state && ROLLBACK_NEEDED=1 && backup_current && restore_snapshot "$BASE" && verify_system_dns || return 1
-    ROLLBACK_NEEDED=0
+    commit_snapshot || return 1
     rm -f "$NODE_CACHE" "$RAW_IP_CACHE"
-    prune_backups
-    ok '已恢复首次快照并验证系统解析；保留软件包和备份。'
+    ok '已恢复本周期原始快照并验证系统解析；保留软件包和备份。'
 }
 
-write_action() {
-    lock_write || return 1
+provider() {
     case "$1" in
-        --restore) restore_dns "${2:-}"; return $? ;;
-        --uninstall) uninstall_all; return $? ;;
-    esac
-    save_pre_state || return 1
-    case "$1" in
-        menu-auto) auto_configure ;;
-        manual) manual_configure ;;
-        *) auto_run ;;
+        cloudflare) MANUAL='1.1.1.1 1.0.0.1' ;;
+        google) MANUAL='8.8.8.8 8.8.4.4' ;;
+        quad9) MANUAL='9.9.9.9 149.112.112.112' ;;
+        *) err '服务商：cloudflare / google / quad9'; return 2 ;;
     esac
 }
 
-auto_run() {
-    ensure_deps && load_akdns_nodes && scan_dns && apply_dns "$CHOSEN_SERVER" "$CHOSEN_PROTO"
+validate_servers() {
+    case "$MANUAL" in *[!0-9a-fA-F:.' ']*) return 2;; esac
+    normalized=''
+    for addr in $MANUAL; do
+        valid_ip "$addr" || valid_ip6 "$addr" || { err "无效 DNS：$addr"; return 2; }
+        case " $normalized " in *" $addr "*) continue;; esac
+        normalized=${normalized:+"$normalized "}$addr
+    done
+    [ -n "$normalized" ] || return 2
+    MANUAL=$normalized
+}
+
+manual_input() {
+    if [ "$1" = menu-provider ]; then
+        printf '1 Cloudflare / 2 Google / 3 Quad9，回车取消：'
+        read -r pick || return 1
+        case "$pick" in 1) provider cloudflare;; 2) provider google;; 3) provider quad9;; *) return 1;; esac
+    else
+        printf '请输入 DNS（IPv4 / IPv6，空格分隔，回车取消）：\n> '
+        read -r MANUAL && [ -n "$MANUAL" ] || return 1
+        validate_servers || return 1
+    fi
+    printf '协议 [回车=默认 UDP / t=强制 TCP / a=测速选优]：'
+    read -r choice || return 1
+    case "$choice" in ''|u|n|udp) PROTOCOL=udp;; t|y|Y|tcp) PROTOCOL=tcp;; a|auto) PROTOCOL=auto;; *) return 1;; esac
+}
+
+configure() {
+    if [ "$BENCH" = 1 ]; then
+        command -v dig >/dev/null 2>&1 || { err '测速需要 dig'; return 1; }
+    else
+        ensure_deps || return 1
+    fi
+    if [ -z "$MANUAL" ] || [ "$PROTOCOL" = auto ] || [ "$BENCH" = 1 ]; then
+        if [ -n "$MANUAL" ]; then DNS_LIST=$MANUAL; else load_akdns_nodes || return 1; fi
+        scan_dns || return 1
+        if [ "$BENCH" = 1 ]; then return 0; fi
+        selected="$CHOSEN_SERVER ${BACKUP_SERVERS:-}"
+    else
+        selected=$MANUAL; CHOSEN_PROTO=$PROTOCOL
+    fi
+    case "$1" in
+        menu-*)
+            printf '将替换 Unbound 主配置、接管系统 DNS 并设置 DHCP 保护。\n上游：%s（%s）\n确认应用？[y/N] ' "$selected" "$CHOSEN_PROTO"
+            ask_yes || { info '已取消。'; return 0; } ;;
+    esac
+    apply_dns "$selected" "$CHOSEN_PROTO"
 }
 
 run() {
-    RUN_DIR=''
-    PRIMARY_SERVER=''; BACKUP_SERVERS=''
+    RUN_DIR=''; PRIMARY_SERVER=''; BACKUP_SERVERS=''
     trap finish EXIT
     trap 'on_interrupt' INT TERM HUP
     case "$1" in
-        --doctor|--status) report "$@" ;;
-        --list-backups) backup_details ;;
-        *)
-            RUN_DIR=$(mktemp -d /tmp/dns-setup.XXXXXX) || exit 1
-            case "$1" in
-                --dry-run) DRY_RUN=1; auto_run ;;
-                --yes|-y) ASSUME_YES=1; write_action --auto ;;
-                *) write_action "$@" ;;
-            esac ;;
+        --doctor|--status) report "$@"; return $? ;;
+        --list-backups) backup_details; return $? ;;
+        --restore) lock_write && restore_dns "${2:-}"; return $? ;;
+        --uninstall) lock_write && uninstall_all; return $? ;;
+        menu-manual|menu-provider) manual_input "$1" || { info '已取消。'; return 1; } ;;
+        --benchmark) BENCH=1; DRY_RUN=1 ;;
+        --dry-run) DRY_RUN=1 ;;
     esac
+    RUN_DIR=$(mktemp -d /tmp/dns-setup.XXXXXX) || return 1
+    if [ "$DRY_RUN" = 0 ]; then lock_write && save_pre_state || return 1; fi
+    configure "$1"
 }
 
-auto_configure() {
-    ensure_deps || return 1
-    load_akdns_nodes || return 1
-    scan_dns || return 1
-
-    printf "\n将使用 %s（%s）作为上游，备用 %s，确认应用？[Y/n] " \
-        "$CHOSEN_SERVER" "$CHOSEN_PROTO" "${BACKUP_SERVERS:-无}"
-    ask_yes || {
-        info "已取消。"
-        return 0
-    }
-
-    PRIMARY_SERVER="$CHOSEN_SERVER"
-    apply_dns "$CHOSEN_SERVER" "$CHOSEN_PROTO"
+usage() {
+    cat <<'HELP'
+用法：sh dns-setup.sh [操作]；无参数打开菜单
+  --auto | --manual IP [IP ...] | --provider cloudflare|google|quad9
+    [--protocol auto|udp|tcp] [--dry-run | --diff | --benchmark | --yes]
+  --benchmark  仅测速；--dry-run 校验预演；--diff 两份配置差异，不写入
+  --yes/-y     允许安装依赖；单独使用即自动应用
+  --status [--json] | --doctor [--json] | --list-backups
+  --restore [时间戳] | --uninstall | --version | --help
+手动和预设默认不强制 TCP；auto 会测速筛选。CLI 应用将替换主配置。
+HELP
 }
 
-manual_configure() {
-    printf "\n请输入 DNS 地址（IPv4 或 IPv6，以空格分隔）：\n> "
-    read -r manual_servers
-    [ -n "$manual_servers" ] || {
-        warn "未输入 DNS，已取消。"
-        return 0
-    }
-
-    for ip in $manual_servers; do
-        if ! valid_ip "$ip" && ! valid_ip6 "$ip"; then
-            err "无效的 DNS 地址：$ip（示例：8.8.8.8 8.8.4.4 或 2606:4700::1111）"
-            return 0
-        fi
+parse_config() {
+    source_mode=''; action=''; explicit=''
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --manual|--provider|--auto)
+                [ -z "$source_mode" ] || return 2
+                source_mode=$1
+                case "$1" in
+                    --manual)
+                        while [ "$#" -gt 1 ]; do
+                            case "$2" in -*) break;; *[!0-9a-fA-F:.]*|'') return 2;; esac
+                            shift; MANUAL="${MANUAL:+$MANUAL }$1"
+                        done
+                        validate_servers || return 2 ;;
+                    --provider) [ "$#" -ge 2 ] && provider "$2" || return 2; shift ;;
+                esac ;;
+            --protocol)
+                [ -z "$explicit" ] || return 2
+                case "${2:-}" in auto|udp|tcp) PROTOCOL=$2; explicit=1; shift;; *) return 2;; esac ;;
+            --dry-run|--diff|--benchmark|--yes|-y)
+                [ -z "$action" ] || return 2; action=$1 ;;
+            *) return 2 ;;
+        esac
+        shift
     done
-
-    printf "是否强制上游使用 TCP？[y/N] "
-    if read -r force_tcp; then
-        :
-    else
-        force_tcp="n"
-    fi
-    manual_proto="udp"
-    case "$force_tcp" in
-        y|Y) manual_proto="tcp" ;;
+    [ -n "$source_mode$action" ] || return 2
+    case "$action" in
+        --diff) SHOW_DIFF=1; action=--dry-run ;;
+        --yes|-y) ASSUME_YES=1; action=--apply ;;
     esac
-
-    ensure_deps || return 1
-    apply_dns "$manual_servers" "$manual_proto"
+    if [ -n "$MANUAL" ] && [ -z "$explicit" ] && [ "$action" != --benchmark ]; then PROTOCOL=udp; fi
+    return 0
 }
 
 menu() {
@@ -1095,22 +1241,38 @@ menu() {
         printf "========================================\n"
         printf "       通用 DNS 配置工具 v%s\n" "$VERSION"
         printf "========================================\n"
-        printf "系统：%s（%s）\n\n" "$OS" "$INIT"
+        printf "系统：%s（%s）\n" "$OS" "$INIT"
+        if [ -f "$MANAGED_MARKER" ]; then
+            printf '已托管 | 上游：'
+            awk '$1=="forward-addr:"{printf "%s ",$2} END{print ""}' "$UNBOUND_CONF" 2>/dev/null || echo '未知'
+        else
+            printf '未托管\n'
+        fi
+        printf '可还原备份：%s | 当前测速并发：%s\n\n' "$(list_backups | awk 'END{print NR+0}')" "$SCAN_PARALLEL"
         printf "  1) 下载 AKDNS 官方脚本并自动测速配置\n"
         printf "  2) 手动输入 DNS 服务商地址\n"
         printf "  3) 查看当前 DNS 状态\n"
         printf "  4) 还原上一次备份的 DNS\n"
+        printf '  5) 仅测速，不修改配置\n  6) DNS 健康诊断\n  7) 查看备份并按时间戳还原\n  8) 常用 DNS 服务商\n  9) 退出托管并恢复本周期原始配置\n'
         printf "  0) 退出\n\n"
-        printf "请选择 [0-4]："
+        printf "请选择 [0-9]："
         read -r choice || {
             printf "\n输入结束，已退出。\n"
             return 0
         }
         case "$choice" in
             1) (run menu-auto); pause ;;
-            2) (run manual); pause ;;
+            2) (run menu-manual); pause ;;
             3) (run --status); pause ;;
-            4) (run --restore); pause ;;
+            4) printf '覆盖当前配置并还原最近备份？[y/N] '; if ask_yes; then (run --restore); fi; pause ;;
+            5) (run --benchmark); pause ;;
+            6) (run --doctor); pause ;;
+            7) (run --list-backups); printf '输入要还原的时间戳，回车取消：'
+               if read -r target && [ -n "$target" ]; then
+                   printf '确认覆盖当前配置？[y/N] '; if ask_yes; then (run --restore "$target"); fi
+               fi; pause ;;
+            8) (run menu-provider); pause ;;
+            9) printf '确认恢复本周期接管前的配置？[y/N] '; if ask_yes; then (run --uninstall); fi; pause ;;
             0) printf "已退出。\n"; return 0 ;;
             *) warn "无效选择，请输入 0-4。"; sleep 1 ;;
         esac
@@ -1118,15 +1280,19 @@ menu() {
 }
 
 detect_system
+case "$#:${1:-}" in 1:--help|1:-h) usage; exit 0;; 1:--version) echo "$VERSION"; exit 0;; esac
 require_root
+resource_profile "$(memory_mb)"
 
-for number in "$COUNT" "$TIMEOUT" "$CACHE_MIN_TTL" "$BACKUP_KEEP"; do
+for number in "$COUNT" "$TIMEOUT" "$CACHE_MIN_TTL" "$BACKUP_KEEP" "$SCAN_PARALLEL"; do
     case "$number" in ''|*[!0-9]*|0?*|??????*) err '参数必须为十进制非负整数'; exit 2;; esac
 done
 [ "$COUNT" -gt 0 ] && [ "$COUNT" -le 20 ] && [ "$TIMEOUT" -gt 0 ] && [ "$TIMEOUT" -le 60 ] && [ "$CACHE_MIN_TTL" -le 86400 ] || exit 2
+[ "$SCAN_PARALLEL" -ge 1 ] && [ "$SCAN_PARALLEL" -le 16 ] || exit 2
+case "$TEST_DOMAIN" in ''|[-.]*|*[!a-zA-Z0-9.-]*) err '测试域名格式无效'; exit 2;; esac
 case "$#:${1:-}:${2:-}" in
     0::) menu ;;
-    1:--version:) echo "$VERSION" ;;
-    1:--auto:|1:--yes:|1:-y:|1:--dry-run:|1:--restore:|1:--uninstall:|1:--list-backups:|1:--status:|1:--doctor:|2:--doctor:--json|2:--status:--json|2:--restore:*) run "$@" ;;
-    *) printf '用法：%s [--auto|--yes|--dry-run|--status [--json]|--doctor [--json]|--list-backups|--restore [时间戳]|--uninstall|--version]\n' "$0"; exit 2 ;;
+    1:--restore:|1:--uninstall:|1:--list-backups:|1:--status:|1:--doctor:|2:--doctor:--json|2:--status:--json) run "$@" ;;
+    2:--restore:*) [ -n "$2" ] || exit 2; run "$@" ;;
+    *) parse_config "$@" || { usage >&2; exit 2; }; run "${action:---apply}" ;;
 esac

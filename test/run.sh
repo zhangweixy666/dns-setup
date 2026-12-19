@@ -28,6 +28,8 @@ for f in "$HERE"/test_*.sh; do
     case "$name" in
         test_static.sh) desc="静态断言" ;;
         test_behavior.sh) desc="沙箱行为" ;;
+        test_selection.sh) desc="选优与资源分档" ;;
+        test_checkconf.sh) desc="真实 Unbound 配置校验" ;;
         test_e2e.sh) desc="故障注入" ;;
         test_uninstall.sh) desc="卸载沙箱" ;;
         test_dnsdown.sh) desc="DNS全断自救" ;;
@@ -36,7 +38,7 @@ for f in "$HERE"/test_*.sh; do
     printf '\n>>> [%s] %s\n' "$desc" "$name"
     out=$(sh "$f" "$TARGET" 2>&1)
     rc=$?
-    if [ "$rc" = 0 ] && echo "$out" | grep -q '^SKIP:'; then echo '    SKIP (live)'; continue; fi
+    if [ "$rc" = 0 ] && echo "$out" | grep -q '^SKIP:'; then printf '    %s\n' "$out"; continue; fi
     p=$(printf '%s\n' "$out" | sed -n 's/.*PASS=\([0-9]*\).*/\1/p' | tail -1)
     q=$(printf '%s\n' "$out" | sed -n 's/.*FAIL=\([0-9]*\).*/\1/p' | tail -1)
     [ -n "$p" ] || p=0

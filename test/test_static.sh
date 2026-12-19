@@ -54,8 +54,8 @@ grepn() {
 
 printf '\n=== 1. 静态检查 ===\n'
 chk "sh -n 语法通过" sh -n "$S"
-grepq "版本号为 2.7.0" 'VERSION="2.7.0"'
-grepq "头注释版本一致" '# 版本：2.7.0'
+grepq "版本号为 2.8.0" 'VERSION="2.8.0"'
+grepq "头注释版本一致" '# 版本：2.8.0'
 if [ "$(grep -c '�' "$S")" = "0" ]; then
     PASS=$((PASS+1)); printf '  [PASS] %s\n' "无 U+FFFD 乱码"
 else
@@ -144,7 +144,7 @@ grepq "回滚删除 NM 配置" 'nm_conf="/etc/NetworkManager'
 grepq "回滚清理 resolvconf" 'tmp_rc='
 
 printf '\n=== 14. v2.3.1 可配置项 ===\n'
-grepq "CACHE_MIN_TTL 可覆盖" 'CACHE_MIN_TTL:-3600'
+grepq "CACHE_MIN_TTL 可覆盖" 'CACHE_MIN_TTL:-0'
 grepq "SCAN_TIMEOUT 可覆盖" 'SCAN_TIMEOUT'
 grepq "SCAN_COUNT 可覆盖" 'SCAN_COUNT'
 grepq "TTL 变量生效" 'cache-min-ttl: \$CACHE_MIN_TTL'

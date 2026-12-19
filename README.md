@@ -8,7 +8,7 @@
 
 <p>手动指定 DNS · 自动测速 · UDP/TCP 智能切换 · DHCP 防覆盖 · 一键回滚</p>
 
-[![Version](https://img.shields.io/badge/version-v2.7.0-2ea44f?style=for-the-badge)](https://github.com/zhangweixy666/dns-setup)
+[![Version](https://img.shields.io/badge/version-v2.8.0-2ea44f?style=for-the-badge)](https://github.com/zhangweixy666/dns-setup)
 [![Platform](https://img.shields.io/badge/platform-Alpine%20%7C%20Debian%20%7C%20Ubuntu-0078d7?style=for-the-badge)](#-系统要求)
 [![Init](https://img.shields.io/badge/init-OpenRC%20%7C%20systemd-orange?style=for-the-badge)](#-系统要求)
 [![Tests](https://img.shields.io/badge/tests-dash%20%2B%20ash-2ea44f?style=for-the-badge)](#-测试)
@@ -24,7 +24,7 @@
 
 ## ⚡ 30 秒上手
 
-**想自己填 DNS？打开菜单 → 输入 `2` → 输入 DNS 地址 → 选择是否强制 TCP。** 不要加 `--auto`，它会替你选节点并应用。
+**想自己填 DNS？打开菜单 → 输入 `2` → 输入 DNS 地址 → 选择协议 → 输入 `y` 确认。** 不要加 `--auto`，它会替你选节点并应用。
 
 ### 已经下载过脚本
 
@@ -36,17 +36,17 @@ sh dns-setup.sh
 
 ### 第一次使用
 
-在 VPS 的 SSH 终端里复制下面整段。它会下载 v2.7.0、校验文件并打开菜单。**打开菜单不会修改 DNS。**
+以下下载 **main 开发版**（本文对应 v2.8.0），校验后打开菜单，不会直接改 DNS。需要固定版本请使用[已发布版本](https://github.com/zhangweixy666/dns-setup/releases)，旧版可能不支持下文的新参数。
 
 ```sh
 mkdir -p /root/dns-setup && cd /root/dns-setup && \
-  base=https://github.com/zhangweixy666/dns-setup/releases/download/v2.7.0 && \
+  base=https://raw.githubusercontent.com/zhangweixy666/dns-setup/main && \
   wget -O dns-setup.sh "$base/dns-setup.sh" && \
   wget -O SHA256SUMS "$base/SHA256SUMS" && \
   sha256sum -c SHA256SUMS && sh dns-setup.sh
 ```
 
-以后重新登录，运行 `sh /root/dns-setup/dns-setup.sh` 就能再次打开菜单。也可以在 [发布页](https://github.com/zhangweixy666/dns-setup/releases/tag/v2.7.0) 下载脚本和校验文件。
+同源校验可发现文件损坏或版本不匹配，不等于独立签名。之后运行 `sh /root/dns-setup/dns-setup.sh` 即可。
 
 ### 交互菜单
 
@@ -54,20 +54,27 @@ mkdir -p /root/dns-setup && cd /root/dns-setup && \
 
 ```text
 ========================================
-       通用 DNS 配置工具 v2.7.0
+       通用 DNS 配置工具 v2.8.0
 ========================================
 系统：Alpine Linux（openrc）
+未托管
+可还原备份：0 | 当前测速并发：6
 
   1) 下载 AKDNS 官方脚本并自动测速配置
   2) 手动输入 DNS 服务商地址
   3) 查看当前 DNS 状态
   4) 还原上一次备份的 DNS
+  5) 仅测速，不修改配置
+  6) DNS 健康诊断
+  7) 查看备份并按时间戳还原
+  8) 常用 DNS 服务商
+  9) 退出托管并恢复本周期原始配置
   0) 退出
 
-请选择 [0-4]：
+请选择 [0-9]：
 ```
 
-> **应用前请注意：** 选 `1` 或 `2` 应用配置会替换 Unbound 主配置，并让系统通过本机 Unbound 解析。如果已有自定义 Unbound、内网 DNS 或分域 VPN，请先备份，并保留 VPS 控制台访问方式。只想看当前设置就选 `3`。
+> **应用前请注意：** 选 `1`、`2` 或 `8` 应用配置会替换 Unbound 主配置，并让系统通过本机 Unbound 解析。如果已有自定义 Unbound、内网 DNS 或分域 VPN，请先备份，并保留 VPS 控制台访问方式。只想看当前设置就选 `3`。
 
 ## 手动修改 DNS
 
@@ -82,18 +89,16 @@ mkdir -p /root/dns-setup && cd /root/dns-setup && \
 | Google，两个地址 | `8.8.8.8 8.8.4.4` |
 | IPv6，需 VPS 有 IPv6 出口 | `2606:4700:4700::1111 2606:4700:4700::1001` |
 
-**第 3 步：选择是否强制 TCP。** 依赖齐全时，回答后会直接应用，**没有第二次确认**。如果提示安装依赖，输入 `y` 同意安装，直接回车则取消安装。
-
-- **一般情况：直接回车**，默认用 UDP，不强制 TCP。
-- **已知 UDP/53 不通、TCP/53 可用：输入 `y` 后回车**，让 Unbound 强制使用 TCP 连接上游。
-
-例如，手动使用 Cloudflare 的两个地址，保持默认协议。下面是终端对话，只输入 `2`、两个 IP 和 `n`，不要把提示文字一起粘贴：
+**第 3 步：选择协议，核对上游后输入 `y` 确认。** 回车使用默认 UDP（不强制 TCP）；`t` 强制 TCP；`a` 对手填地址测速筛选。缺软件时会先询问安装，取消应用不会卸载软件。
 
 ```text
-请选择 [0-4]：2
-请输入 DNS 地址（IPv4 或 IPv6，以空格分隔）：
+请选择 [0-9]：2
+请输入 DNS（IPv4 / IPv6，空格分隔，回车取消）：
 > 1.1.1.1 1.0.0.1
-是否强制上游使用 TCP？[y/N] n
+协议 [回车=默认 UDP / t=强制 TCP / a=测速选优]：
+将替换 Unbound 主配置、接管系统 DNS 并设置 DHCP 保护。
+上游：1.1.1.1 1.0.0.1（udp）
+确认应用？[y/N] y
 ```
 
 **第 4 步：返回菜单，选 `3` 检查。** 看「上游配置」里的 `forward-addr` 是否为刚填的 IP。看到 `nameserver 127.0.0.1` 是正常的：它是本机 Unbound 的入口，不是你填写的上游。
@@ -102,11 +107,27 @@ mkdir -p /root/dns-setup && cd /root/dns-setup && \
 系统程序 → 127.0.0.1（本机 Unbound）→ 1.1.1.1 / 1.0.0.1
 ```
 
+### 手动命令行与预设
+
+以下示例只读，不安装依赖、不修改 DNS 或持久缓存：
+
+```sh
+sh dns-setup.sh --manual 1.1.1.1 1.0.0.1 --protocol tcp --dry-run
+sh dns-setup.sh --provider quad9 --diff
+sh dns-setup.sh --provider google --benchmark
+```
+
+**确认后再应用**：CLI 不会重复询问是否覆盖配置。以下示例保留两个上游，强制 TCP。
+
+```sh
+sh dns-setup.sh --manual 1.1.1.1 1.0.0.1 --protocol tcp && sh dns-setup.sh --doctor
+```
+
 ## 自动选择 DNS
 
 不想自己选地址就用菜单 `1`。脚本会下载节点、测速并显示推荐结果。确认后才应用；不想改就输入 `n`。
 
-也可以退出菜单，在脚本目录运行下面的命令。**预演只针对自动模式，不会预演手动输入的地址。**
+也可以退出菜单执行下列命令。不指定地址时，预演使用自动模式。
 
 ```sh
 # 仅预演。缺依赖时会提示并退出，不会自动安装。
@@ -124,10 +145,10 @@ sh dns-setup.sh --auto && sh dns-setup.sh --doctor
 | 你想做什么 | 菜单 | 在脚本目录执行 |
 |---|---|---|
 | 查看当前 DNS 和上游地址 | `3` | `sh dns-setup.sh --status` |
-| 检查解析是否正常 | — | `sh dns-setup.sh --doctor` |
+| 检查解析是否正常 | `6` | `sh dns-setup.sh --doctor` |
 | 撤销上一次配置 | `4` | `sh dns-setup.sh --restore` |
-| 查看可选备份 | — | `sh dns-setup.sh --list-backups` |
-| 退出托管，恢复首次接管前的配置 | — | `sh dns-setup.sh --uninstall` |
+| 查看可选备份 | `7` | `sh dns-setup.sh --list-backups` |
+| 退出托管，恢复本周期接管前的配置 | `9` | `sh dns-setup.sh --uninstall` |
 
 想恢复更早的配置？先列出备份，再把示例时间戳换成列表里实际存在的时间戳。恢复会覆盖快照范围内后来手工修改的文件，操作前请先备份。
 
@@ -135,7 +156,7 @@ sh dns-setup.sh --auto && sh dns-setup.sh --doctor
 sh dns-setup.sh --restore 20261213-110530
 ```
 
-> `--restore` 恢复某次操作前的状态，恢复后可能仍由 Unbound 托管。`--uninstall` 需要首次未托管快照；旧版用户请先看[常见问题](#-常见问题)。
+> `--restore` 恢复某次操作前的状态，恢复后可能仍由 Unbound 托管。`--uninstall` 需要本周期未托管快照；旧版用户请先看[常见问题](#-常见问题)。
 
 ## 🎯 解决什么问题
 
@@ -144,7 +165,8 @@ sh dns-setup.sh --restore 20261213-110530
 ## ✨ 核心特性
 
 - 只解析 AKDNS 官方脚本中的 IPv4 列表，不执行远端代码。下载失败尝试 curl --resolve 保留 TLS 主机名；仍失败或列表无效时读取缓存，超过七天提示。无缓存可在交互菜单手动输入 IPv4 / IPv6。
-- 并发测试节点，默认每协议两次。UDP 有有效样本则优先，否则强制 TCP；同协议先看成功次数，再看平均延迟。最多写入四个不同上游，实际调度由 Unbound 决定。
+- 每节点每协议默认三次。先比成功次数，再比平均延迟，完全相同优先 UDP。UDP 不自动重试 TCP，排除截断样本。测速最多选四个上游，备用要求同协议且成功率超过一半。首选不超过一半时会警告。实际调度由 Unbound 决定。
+- 应用与诊断分别验证本地、系统解析；首选域名失败时尝试 `www.cloudflare.com`、`example.org`，JSON 用 `fallback_used` 标识降级。还原和卸载只要求系统解析可用。
 - 尝试 immutable 并复核，按环境处理 udhcpc、dhcpcd、systemd-resolved、NetworkManager、networkd 和 resolvconf。检测到标记不等于续租已实测。非托管系统配置不要与脚本同时编辑。
 - 先快照再改配置。失败、INT/TERM/HUP 尝试恢复上次文件、符号链接、服务运行和自启状态；只对支持的普通服务状态生效。不是跨文件系统原子事务，不覆盖断电、SIGKILL、已安装软件包、日志及缓存。失败时检查输出和保留的快照。
 
@@ -154,28 +176,48 @@ sh dns-setup.sh --restore 20261213-110530
 |---|---|
 | 无参数 | [打开菜单](#交互菜单)，选 `2` [手动输入 DNS](#手动修改-dns) |
 | `--auto` | 测速并应用；缺依赖时先确认安装 |
-| `--yes` / `-y` | 自动模式并同意安装依赖，不与其他选项组合 |
-| `--dry-run` | 使用临时目录联网测速、校验预览，退出清理；不装包、不写持久缓存、不改系统 DNS；日志配置以应用时实际权限为准 |
+| `--manual IP [IP ...]` | 手动指定 IPv4/IPv6，地址用独立参数 |
+| `--provider 名称` | cloudflare、google 或 quad9，与手动、自动模式互斥 |
+| `--protocol auto/udp/tcp` | `auto` 测速筛选；`udp` 不强制 TCP；`tcp` 强制 TCP。手动和预设默认 `udp`，自动模式默认 `auto` |
+| `--benchmark` | 仅测速，需 dig。未指定上游时下载列表或读取缓存。指定协议限制排名，不减少采样 |
+| `--diff` | 预览 Unbound 主配置与 resolv.conf 差异，需 diff；不包括 DHCP 钩子差异 |
+| `--dry-run` | 在临时目录校验预览，自动选优时联网测速；日志路径以应用时为准 |
+| `--yes` / `-y` | 同意装包并应用；单独使用即自动应用。与三个只读选项四选一 |
+| `--help` | 查看用法 |
 | `--status [--json]` | 系统解析、本地解析、服务、配置有效性、保护和备份数量 |
 | `--doctor [--json]` | 健康判断；文本包含操作建议；不健康返回非零，未托管时不要求本地 Unbound 在线 |
 | `--list-backups` | 时间戳、托管模式、协议及可读的上游。auto 不是强制 UDP |
 | `--restore [时间戳]` | 恢复指定或最新快照，随后验证系统解析。示例：`sh dns-setup.sh --restore 20261213-110530` |
-| `--uninstall` | 恢复首次未托管快照并验证系统解析，保留软件包和历史备份 |
+| `--uninstall` | 恢复本周期未托管快照并验证系统解析，保留软件包和历史备份 |
 | `--version` | 查看版本 |
 
 ## 🔧 可调参数
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `CACHE_MIN_TTL` | 3600 | 0–86400 秒；动态域名建议调小 |
-| `SCAN_COUNT` | 2 | 1–20 次/协议 |
+| `CACHE_MIN_TTL` | 0 | 0–86400 秒；默认不延长权威 TTL |
+| `SCAN_COUNT` | 3 | 1–20 次/协议 |
+| `SCAN_PARALLEL` | 自动 | 每批 1–16 个节点 |
 | `SCAN_TIMEOUT` | 1 | 1–60 秒/次 |
 | `BACKUP_KEEP` | 10 | 成功提交后保留的历史份数；0 不裁剪 |
-| `TEST_DOMAIN` | www.google.com | 应能正常解析的测试域名 |
+| `TEST_DOMAIN` | www.google.com | 固定测速域名和首选验证域名 |
+
+取宿主内存和可见标准 cgroup v1/v2 限制的较小值；无法读取时按 256 MiB 处理。缓存额度不是进程内存上限。
+
+| 内存 MiB | 消息 / RRset 缓存 MiB | 并发 |
+|---|---|---|
+| ≤256 | 2 / 4 | 4 |
+| 257–512 | 4 / 8 | 6 |
+| 513–1024 | 8 / 16 | 6 |
+| >1024 | 16 / 32 | 8 |
 
 ## 📂 配置与备份位置
 
-`/etc/unbound/unbound.conf`、`/etc/resolv.conf`、`/etc/dns-setup-managed`。状态目录 `/var/lib/dns-setup/` 包含 `backup/state.YYYYMMDD-HHMMSS`、首次 `original`、缓存 `nodes.cache`、写锁 `lock/pid` 和操作中的 `txn.*`。完整快照可能含系统配置，请勿公开。恢复会覆盖快照范围内后来对共享文件的编辑，请事先备份。
+系统文件：`/etc/unbound/unbound.conf`、`/etc/resolv.conf`、`/etc/dns-setup-managed`。状态目录 `/var/lib/dns-setup/` 内：
+
+- `original`：本周期基线。未托管转为托管时更新，旧基线归档到 `original.时间戳`。连续改上游不会替换基线。
+- `backup/state.时间戳`：成功操作前的快照；`backup/failed.时间戳` 仅用于诊断，不参与还原。旧版历史无法追溯区分成败。历史、失败、旧基线分别按 `BACKUP_KEEP` 裁剪。
+- `nodes.cache` 为节点缓存，`lock/pid` 为写锁，`txn.*` 为进行中的事务。快照与差异输出可能含私有配置，请勿公开。还原会覆盖相应文件后续的人工修改。
 
 ## 🧩 系统要求
 
@@ -189,11 +231,11 @@ LIVE_DNS=1 sh test/run.sh             # 另测外部 DNS 与 GitHub 连通性
 shellcheck -S warning dns-setup.sh
 ```
 
-CI 在 dash 和 Alpine ash 下运行，事务测试用模拟服务，不能代替真机重启、断网或 DHCP 续租测试。
+安装 `unbound-checkconf` 时还会在隔离的账号、目录设置下检查生成配置。缺少工具时该组跳过。CI 使用 dash 和 Alpine ash，模拟服务不代表真机重启、断网或 DHCP 续租验收。
 
 ## ❓ 常见问题
 
-**为什么没有看到菜单？** 请在交互式 SSH 终端运行 `sh dns-setup.sh`，不要加 `--auto` 或使用管道把脚本传给 `sh`。v2.7.0 手动入口是菜单 `2`，没有 `--manual` 参数。
+**为什么没有看到菜单？** 请在交互式 SSH 终端运行 `sh dns-setup.sh`，不要加 `--auto` 或使用管道把脚本传给 `sh`。手动入口是菜单 `2` 或 `--manual`。
 
 **旧版已接管，为什么不能直接卸载？** 旧备份没有原始服务状态。先用 `--list-backups` 找到接管前的非本地 DNS 备份，核对后 `--restore 时间戳`，手工确认原服务。旧版还原只能尽力恢复文件，不能推断原服务。
 
@@ -203,7 +245,7 @@ CI 在 dash 和 Alpine ash 下运行，事务测试用模拟服务，不能代�
 
 ## 📜 更新记录
 
-v2.7.0：预演、完整快照、缓存、诊断、稳定性排序与测试升级。详见 [CHANGELOG](CHANGELOG.md)。
+v2.8.0：按接管周期还原、隔离失败快照、跨协议选优、资源分档、手动预演与扩展菜单。详见 [CHANGELOG](CHANGELOG.md)。
 
 ## 🔗 相关项目
 

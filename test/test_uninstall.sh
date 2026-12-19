@@ -50,42 +50,14 @@ case "$first" in
     *) ng "首项错误：$first" ;;
 esac
 
-printf '\n=== B. uninstall 选备份：跳过空与本地指向 ===\n'
-found=""
-for f in $(list_backups resolv.conf); do
-    [ -s "$f" ] || continue
-    if grep -qE '^[[:space:]]*nameserver[[:space:]]+(127\.0\.0\.1|::1)' "$f" 2>/dev/null; then
-        continue
-    fi
-    found="$f"
-    break
-done
-case "$found" in
-    *20260102*) okc "正确选中 20260102（跳过空文件与指向本地）" ;;
-    "") ng "未选中任何备份" ;;
-    *) ng "选错：$found" ;;
-esac
-
-printf '\n=== C. 无可用备份时回落公共 DNS ===\n'
-rm -f "$W/lib/backup"/*
-: > "$W/resolv.conf"
-for f in $(list_backups resolv.conf); do
-    [ -n "$f" ] && break
-done
-if ! grep -qE '^[[:space:]]*nameserver' "$W/resolv.conf" 2>/dev/null; then
-    printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$W/resolv.conf"
-fi
-if grep -q '1.1.1.1' "$W/resolv.conf"; then okc "空备份场景下写入公共 DNS 兜底"; else ng "未写兜底"; fi
-
-printf '\n=== D. 解析失败用缓存降级 ===\n'
-: > "$W/lib/nodes.cache"
-printf '66.66.66.66 45.207.157.146\n' > "$W/lib/nodes.cache"
-DNS_LIST=""
-if [ -s "$W/lib/nodes.cache" ]; then
-    DNS_LIST=$(cat "$W/lib/nodes.cache" 2>/dev/null)
-fi
-if [ -n "$DNS_LIST" ]; then okc "解析为空时读到缓存：$DNS_LIST"; else ng "缓存未生效"; fi
-
+printf '\n=== B. 调用生产逻辑，缺少可信基线必须拒绝卸载 ===\n'
+BASE="$W/missing"
+touch "$MANAGED_MARKER"
+if uninstall_all > "$W/log"; then ng '意外卸载'; else okc '缺基线拒绝卸载'; fi
+if grep -qx 'nameserver 10.9.9.9' "$W/resolv.conf"; then okc '不擅自换成公共 DNS'; else ng '误改 DNS'; fi
+mkdir -p "$BASE/files$(dirname "$MANAGED_MARKER")"
+touch "$BASE/files$MANAGED_MARKER"
+if uninstall_all > "$W/log"; then ng '托管快照当作基线'; else okc '拒绝托管快照'; fi
 printf '\n----------------------------------------\n'
 printf 'PASS=%d  FAIL=%d\n' "$PASS" "$FAIL"
 rm -rf "$W"

@@ -260,43 +260,13 @@ printf 'junk\n' > "$BD/resolv.conf.bak2"
 BACKUP_KEEP=3
 . "$W/lb.sh"
 BACKUP_DIR="$BD"
-for prefix in resolv.conf unbound.conf; do
-    n=0
-    for f in $(list_backups "$prefix"); do
-        n=$((n + 1))
-        [ "$n" -gt "$BACKUP_KEEP" ] && rm -f "$f" 2>/dev/null || true
-    done
-done
+STATE="$W/state"
+prune_backups
 cnt=$(ls -1 "$BD/resolv.conf."* 2>/dev/null | wc -l)
 # 3 份时间戳备份 + unknown + bak2 = 5 个文件应全部保留
 if [ "$cnt" = "5" ]; then okc "非时间戳文件不占名额（剩 $cnt 个）"; else ng "文件数异常：$cnt"; fi
 if [ -f "$BD/resolv.conf.20260105-000005" ]; then okc "最新备份未误删"; else ng "最新备份被删"; fi
 if [ -f "$BD/resolv.conf.20260101-000001" ]; then ng "超额备份未被清理"; else okc "超额备份已清理"; fi
-
-printf '\n=== O. uninstall 回退优先级 ===\n'
-BD2="$W/bk2"
-mkdir -p "$BD2"
-printf 'nameserver 10.1.1.1
-' > "$BD2/resolv.conf.20260102-000002"
-printf 'nameserver 127.0.0.1
-' > "$BD2/resolv.conf.20260103-000003"
-printf '' > "$BD2/resolv.conf.20260104-000004"
-found=""
-. "$W/lb.sh"
-BACKUP_DIR="$BD2"
-for f in $(list_backups resolv.conf); do
-    [ -s "$f" ] || continue
-    if grep -qE '^[[:space:]]*nameserver[[:space:]]+(127\.0\.0\.1|::1)' "$f" 2>/dev/null; then
-        continue
-    fi
-    found="$f"
-    break
-done
-case "$found" in
-    *20260102*) okc "跳过空备份与本地指向，选中最旧的有效备份" ;;
-    "") ng "未找到可用备份" ;;
-    *) ng "选错备份：$found" ;;
-esac
 
 printf '\n----------------------------------------\n'
 printf 'PASS=%d  FAIL=%d\n' "$PASS" "$FAIL"
